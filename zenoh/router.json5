@@ -1,0 +1,8 @@
+// Zenoh router untuk Raspberry Pi.
+// Port listen diatur dari run.sh (-l tcp/0.0.0.0:$ZENOH_PORT) sesuai config.env.
+{
+  mode: "router",
+  scouting: {
+    multicast: { enabled: true },   // ESP32 bisa menemukan router otomatis kalau locator dikosongkan
+  },
+}

@@ -1,0 +1,12 @@
+.venv/
+logs/
+run/
+__pycache__/
+*.py[cod]
+database/data/
+database/backup_*.sql
+config.env.backup
+*.dump
+*.sql.gz
+firmware/.pio/
+.DS_Store
