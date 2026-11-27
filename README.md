@@ -450,6 +450,7 @@ Semua endpoint data menerima query `device_id`. Kalau tidak diisi, dipakai `DEVI
 | `GET` | `/api/export.csv?hours=24&device_id=` | Export CSV per alat atau semua alat (`device_id=all`, `start_date`, `end_date`). |
 | `GET` | `/api/db/overview?limit=15` | Ringkasan database PostgreSQL, daftar tabel, topik Zenoh, dan kontrak payload. |
 | `GET` | `/api/db/sheet?table=readings` | Data lengkap bergaya spreadsheet dengan filter perangkat/tanggal, pencarian, sort kolom, dan paginasi (`readings`, `events`, `devices`, `device_settings`). |
+| `PATCH` | `/api/db/sheet/row` | Edit isi baris pada tabel database (`readings`, `events`, `devices`, `device_settings`) langsung dari Mode Sheet. |
 | `GET` | `/api/db/sheet.csv?table=events` | Ekspor CSV penuh sesuai filter dan urutan aktif pada Mode Sheet. |
 | `POST` | `/api/cmd?device_id=` | Kirim perintah ke alat. Body: `{"mode":"auto"}`, `{"m1":120}`, `{"r1":1}`, `{"cfg":{"temp":28.5}}`. |
 | `WS` | `/ws` | WebSocket realtime. Pesan `hello`, `data`, `presence`, `event`, `device` semuanya membawa `device_id`. |
@@ -474,7 +475,7 @@ curl -s -X POST 'http://127.0.0.1:8080/api/cmd?device_id=smartroom-02' \
 - `deviceMeta` di kartu kenyamanan menampilkan `device_id · lokasi`.
 - Kalau alat baru mendaftar saat halaman terbuka, selector otomatis diperbarui lewat pesan WebSocket `device`.
 - Tab **Database** menampilkan isi tabel PostgreSQL, topik Zenoh, pemetaan payload ESP32 → database, dan snippet `config.h` per perangkat dengan auto-refresh.
-- Tombol **📊 Tampilkan Data Lengkap** (dan **📊 Lihat Semua Riwayat (Mode Sheet)** atau klik baris tabel) membuka tampilan spreadsheet bergaya Google Sheets / Excel untuk seluruh riwayat `readings`, `events`, `devices`, dan `device_settings` lengkap dengan huruf kolom (`A`, `B`, `C`, ...), nomor baris sticky, formula bar (`fx`) + salin sel, navigasi panah keyboard, sort multi-kolom, filter perangkat & rentang tanggal, pencarian instan, paginasi hingga 2.000 baris/halaman, dan ekspor CSV penuh.
+- Tombol **📊 Tampilkan Data Lengkap** (dan **📊 Lihat Semua Riwayat (Mode Sheet)** atau klik baris tabel) membuka tampilan spreadsheet bergaya Google Sheets / Excel untuk seluruh riwayat `readings`, `events`, `devices`, dan `device_settings` lengkap dengan huruf kolom (`A`, `B`, `C`, ...), nomor baris sticky, formula bar (`fx`) + salin sel, **edit sel langsung via formula bar (`Enter` / 💾 Simpan Sel) maupun edit satu baris penuh via tombol `✏️` / klik ganda sel**, navigasi panah keyboard, sort multi-kolom, filter perangkat & rentang tanggal, pencarian instan, paginasi hingga 2.000 baris/halaman, dan ekspor CSV penuh.
 - Tanpa browser, jalankan `./rundatabase.sh` (atau `./run.sh database`) untuk monitor database realtime di terminal.
 
 ---
@@ -639,24 +640,50 @@ sudo ufw enable
 
 ---
 
-## 15. Struktur Project
+## 15. Deploy Frontend ke Vercel & Cloudflare Tunnel
+
+Untuk mengakses dashboard dari internet tanpa membuka port router:
+
+### A. Cloudflare Tunnel (Backend Raspberry Pi)
+
+Jalankan quick tunnel Cloudflare menuju port backend (`8080`):
+
+```bash
+./run.sh tunnel start    # nyalakan cloudflared (URL dicatat di logs/tunnel_url.txt)
+./run.sh tunnel status   # cek PID dan URL publik aktif
+./run.sh tunnel url      # cetak URL https://*.trycloudflare.com aktif
+./run.sh tunnel stop     # hentikan tunnel smartroom-pi (tidak mengganggu service lain)
+```
+
+### B. Deploy Frontend ke Vercel
+
+Root repositori sudah menyertakan `vercel.json` (`outputDirectory: "frontend"`).
+
+1. Import repo `naufalasy7/smartroom-pi` di [vercel.com](https://vercel.com) dan klik **Deploy** (tanpa perlu build command).
+2. Setelah situs Vercel terbuka, klik tombol **🌐 Server Backend** di kanan atas header (atau buka langsung dengan query `?api=https://xxxx.trycloudflare.com`).
+3. Masukkan URL publik Cloudflare Tunnel dari `./run.sh tunnel url`, lalu klik **Uji & Simpan** (backend FastAPI sudah mengaktifkan `CORSMiddleware` untuk akses lintas domain dan WebSocket `wss://`).
+
+---
+
+## 16. Struktur Project
 
 ```
-run.sh                  launcher service + simulator + pairing CLI
+run.sh                  launcher service + simulator + pairing + cloudflared tunnel CLI
+vercel.json             konfigurasi static deploy frontend ke Vercel
 config.env              konfigurasi lengkap (multi-perangkat)
 requirements.txt        dependensi Python
 simulator.py            simulator ESP32 multi-perangkat
 backend/main.py         Zenoh ↔ PostgreSQL ↔ REST/WebSocket, pairing, multi-device
-frontend/               website (Chart.js & font dibundel, jalan offline)
+frontend/               website (Chart.js & font dibundel, jalan offline maupun Vercel)
 firmware/               PlatformIO ESP32 (zenoh-pico)
 zenoh/router.json5      konfigurasi Zenoh router
-logs/                   log runtime
+logs/                   log runtime (termasuk tunnel.log & tunnel_url.txt)
 run/                    PID file runtime
 ```
 
 ---
 
-## 16. Skor Kenyamanan
+## 17. Skor Kenyamanan
 
 Skor 0–100 dihitung di `backend/main.py` fungsi `comfort()`:
 
@@ -670,7 +697,7 @@ Bobot: suhu 35 %, kelembapan 25 %, gas 25 %, cahaya 10 %, suara 5 %. Ubah bobot/
 
 ---
 
-## 17. Referensi
+## 18. Referensi
 
 - [Tailscale Installation](https://tailscale.com/kb/1017/install)
 - [Eclipse Zenoh Installation](https://zenoh.io/docs/getting-started/installation/)

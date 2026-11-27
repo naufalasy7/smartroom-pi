@@ -450,3 +450,28 @@ Jika Anda adalah agen AI atau developer yang melanjutkan pengembangan proyek ini
   - Versi aset frontend diperbarui ke `v=3.2` pada `index.html`.
 - **Repositori GitHub & Tunnel**:
   - Proyek diinisialisasi ke Git dengan `.gitignore` (mengecualikan `.venv/`, `logs/`, `run/`, `__pycache__/`, `database/data/`, dan file backup dump) serta disinkronkan ke `https://github.com/naufalasy7/smartroom-pi` (`branch: main`).
+
+---
+
+## 16. Persiapan Vercel, CORS Backend, & Cloudflare Tunnel CLI (27 November 2026)
+- **Konfigurasi Vercel (`vercel.json`)**:
+  - Ditambahkan `vercel.json` di root dengan `"framework": null` dan `"outputDirectory": "frontend"` agar repositori `naufalasy7/smartroom-pi` siap langsung di-deploy sebagai static frontend di Vercel.
+- **Backend CORS (`backend/main.py`)**:
+  - Ditambahkan `CORSMiddleware` (`allow_origins=["*"]`, `allow_methods=["*"]`, `allow_headers=["*"]`) pada FastAPI agar frontend yang di-host di Vercel dapat mengakses endpoint REST API & ekspor CSV di Raspberry Pi.
+- **Frontend Configurable Backend URL (`frontend/index.html`, `frontend/app.js`)**:
+  - Ditambahkan dukungan URL backend dinamis (`apiUrl()` & `wsUrl()`) lewat parameter `?api=https://...`, `localStorage` (`smartroom_api_base`), dan modal **🌐 Server Backend** di header (`#serverBtn` / `#serverModal`) lengkap dengan uji koneksi `/api/status` dan reset ke origin lokal.
+  - Versi aset diperbarui ke `v=3.3`.
+- **Cloudflare Tunnel di `run.sh`**:
+  - Ditambahkan subperintah `./run.sh tunnel [start|stop|restart|status|url|logs]` (serta alias `tunnel-start`, `tunnel-stop`, `tunnel-status`, `tunnel-url`) menggunakan `setsid nohup cloudflared tunnel --url http://127.0.0.1:$HTTP_PORT` dengan PID terisolasi di `run/tunnel.pid` dan URL tercatat di `logs/tunnel_url.txt` agar tidak mengganggu tunnel layanan lain.
+- **Dokumentasi**:
+  - Menambahkan bagian **Deploy Frontend ke Vercel & Cloudflare Tunnel** di `README.md`.
+
+---
+
+## 17. Fitur Edit Baris & Sel Tabel Database di Mode Sheet (27 November 2026)
+- **Backend (`backend/main.py`)**:
+  - Menambahkan metadata `pk_fields` dan `editable` per kolom pada `SHEET_TABLES` & response `/api/db/sheet`.
+  - Menambahkan endpoint `PATCH /api/db/sheet/row` (`SheetRowPatch`) untuk mengubah nilai sel atau multi-kolom per baris secara aman (parameterized query + validasi tipe angka, boolean, mode `auto`/`manual`, timestamp ISO/WIB, JSONB pada `device_settings`, serta sinkronisasi `pairing_hash` & broadcast WebSocket saat `devices` diubah).
+- **Frontend (`frontend/index.html`, `frontend/style.css`, `frontend/app.js`)**:
+  - Formula bar (`fx`) kini mendukung edit langsung untuk sel yang bersifat editable (`Enter` atau tombol **💾 Simpan Sel**).
+  - Menambahkan tombol **✏️** pada kolom nomor baris, tombol **✏️ Edit Baris** di formula bar, serta klik ganda sel untuk membuka modal **Edit Baris Database** (`#sheetEditModal`) lengkap dengan dropdown pilihan (`mode`, `relay1`, `relay2`, `sound`, `dht_ok`, `enabled`) dan editor JSON untuk `device_settings`.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Smart Room Comfort Mapping - launcher untuk Raspberry Pi OS (Debian Bookworm)
-# Pemakaian: ./run.sh [start|stop|restart|status|db|database|bridge|simulate|simulate-all|stop-sim|devices|topics|pair|logs|autostart|no-autostart]
+# Pemakaian: ./run.sh [start|stop|restart|status|db|database|bridge|tunnel|simulate|simulate-all|stop-sim|devices|topics|pair|logs|autostart|no-autostart]
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -430,7 +430,92 @@ print("  Auth Token unik berhasil didaftarkan di server.")
 cmd_logs() {
   local files=("$LOG/backend.log" "$LOG/zenohd.log" "$LOG/postgres.log") f
   for f in "$LOG"/simulator*.log; do [[ -e "$f" ]] && files+=("$f"); done
+  [[ -e "$LOG/tunnel.log" ]] && files+=("$LOG/tunnel.log")
   tail -n 40 -F "${files[@]}"
+}
+
+# ---------------------------------------------------------------- Cloudflare Tunnel
+tunnel_url() {
+  if [[ -f "$LOG/tunnel_url.txt" ]]; then
+    tr -d '[:space:]' < "$LOG/tunnel_url.txt"
+  elif [[ -f "$LOG/tunnel.log" ]]; then
+    grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$LOG/tunnel.log" | head -n 1 || true
+  fi
+}
+
+start_tunnel() {
+  if alive tunnel; then
+    local url; url="$(tunnel_url)"
+    ok "Cloudflare Tunnel sudah jalan${url:+ ($url)}"
+    return 0
+  fi
+  command -v cloudflared >/dev/null 2>&1 || {
+    err "cloudflared belum terpasang di PATH."
+    exit 1
+  }
+  if ! curl -fs "http://127.0.0.1:$HTTP_PORT/api/status" >/dev/null 2>&1; then
+    info "Backend belum jalan, menyalakan semua service dulu"
+    cmd_start
+  fi
+  info "Menyalakan Cloudflare Tunnel ke http://127.0.0.1:$HTTP_PORT..."
+  : > "$LOG/tunnel.log"
+  rm -f "$LOG/tunnel_url.txt"
+  setsid nohup cloudflared tunnel --url "http://127.0.0.1:$HTTP_PORT" \
+    --logfile "$LOG/tunnel.log" >/dev/null 2>&1 < /dev/null &
+  local pid=$!
+  echo "$pid" > "$RUN/tunnel.pid"
+  local url=""
+  for _ in $(seq 1 30); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      err "Cloudflare Tunnel berhenti mendadak. Cek $LOG/tunnel.log"
+      rm -f "$RUN/tunnel.pid"
+      exit 1
+    fi
+    url="$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$LOG/tunnel.log" | head -n 1 || true)"
+    [[ -n "$url" ]] && break
+    sleep 1
+  done
+  if [[ -n "$url" ]]; then
+    echo "$url" > "$LOG/tunnel_url.txt"
+    ok "Cloudflare Tunnel aktif: $url"
+    echo "  Forward ke : http://127.0.0.1:$HTTP_PORT"
+    echo "  Log        : $LOG/tunnel.log"
+    echo "  Vercel URL : masukkan $url di menu Server Backend (atau ?api=$url)"
+  else
+    warn "Tunnel berjalan (PID $pid), namun URL belum muncul di $LOG/tunnel.log"
+  fi
+}
+
+stop_tunnel() {
+  if alive tunnel; then
+    stop_pid tunnel
+  else
+    rm -f "$RUN/tunnel.pid"
+    info "Cloudflare Tunnel tidak sedang berjalan"
+  fi
+  rm -f "$LOG/tunnel_url.txt"
+}
+
+status_tunnel() {
+  if alive tunnel; then
+    local url; url="$(tunnel_url)"
+    ok "Cloudflare Tunnel : jalan (PID $(cat "$RUN/tunnel.pid"))${url:+ -> $url}"
+  else
+    warn "Cloudflare Tunnel : mati"
+  fi
+}
+
+cmd_tunnel() {
+  local sub="${1:-status}"
+  case "$sub" in
+    start)   start_tunnel ;;
+    stop)    stop_tunnel ;;
+    restart) stop_tunnel; start_tunnel ;;
+    status)  status_tunnel ;;
+    url)     tunnel_url; echo ;;
+    logs)    tail -n 40 -F "$LOG/tunnel.log" ;;
+    *) err "Pemakaian: ./run.sh tunnel [start|stop|restart|status|url|logs]"; exit 1 ;;
+  esac
 }
 
 cmd_autostart() {
@@ -470,10 +555,15 @@ case "${1:-start}" in
   topics)         cmd_topics ;;
   pair)           cmd_pair "${2:-}" "${3:-}" "${4:-}" ;;
   logs)           cmd_logs ;;
+  tunnel)         shift; cmd_tunnel "${1:-status}" ;;
+  tunnel-start)   start_tunnel ;;
+  tunnel-stop)    stop_tunnel ;;
+  tunnel-status)  status_tunnel ;;
+  tunnel-url)     tunnel_url; echo ;;
   bridge|zenoh-bridge) shift; exec "$VENV/bin/python" "$ROOT/zenoh_bridge.py" "$@" ;;
   db|psql|console) shift; exec "$ROOT/database/console.sh" "$@" ;;
   database|dbwatch|rundatabase) shift; exec "$ROOT/rundatabase.sh" "$@" ;;
   autostart)      cmd_autostart ;;
   no-autostart)   sudo systemctl disable smartroom.service && ok "Autostart dimatikan" ;;
-  *) echo "Pemakaian: ./run.sh [start|stop|restart|status|db|database|bridge|simulate [device-id]|simulate-all|stop-sim|devices|topics|pair <device-id> [nama] [lokasi]|logs|autostart|no-autostart]"; exit 1 ;;
+  *) echo "Pemakaian: ./run.sh [start|stop|restart|status|db|database|bridge|tunnel [start|stop|restart|status|url|logs]|simulate [device-id]|simulate-all|stop-sim|devices|topics|pair <device-id> [nama] [lokasi]|logs|autostart|no-autostart]"; exit 1 ;;
 esac

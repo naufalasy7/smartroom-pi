@@ -26,11 +26,12 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 import asyncpg
 import zenoh
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -714,6 +715,15 @@ async def add_no_cache_header(request, call_next):
     return response
 
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
 # --------------------------------------------------------------------------- REST
 class Cfg(BaseModel):
     temp: Optional[float] = Field(None, ge=10, le=60)
@@ -982,64 +992,68 @@ async def db_overview(limit: int = Query(15, ge=1, le=100)):
 
 SHEET_TABLES = {
     "readings": {
+        "pk_fields": ["id"],
         "columns": [
-            {"key": "id", "label": "ID", "type": "int", "sql": "r.id"},
-            {"key": "ts_wib", "label": "Waktu (WIB)", "type": "text", "sql": "r.ts"},
-            {"key": "device_id", "label": "ID Perangkat", "type": "text", "sql": "r.device_id"},
-            {"key": "device_name", "label": "Nama Ruangan", "type": "text", "sql": "COALESCE(d.name, r.device_id)"},
-            {"key": "location", "label": "Lokasi", "type": "text", "sql": "COALESCE(d.location, '-')"},
-            {"key": "temperature", "label": "Suhu (°C)", "type": "num", "sql": "r.temperature"},
-            {"key": "humidity", "label": "Kelembapan (%)", "type": "num", "sql": "r.humidity"},
-            {"key": "dht_ok", "label": "Status DHT", "type": "text", "sql": "r.dht_ok"},
-            {"key": "gas", "label": "Gas MQ-2 (ADC)", "type": "int", "sql": "r.gas"},
-            {"key": "light", "label": "Cahaya LDR (ADC)", "type": "int", "sql": "r.light"},
-            {"key": "sound_value", "label": "Suara CZN-15E (ADC)", "type": "int", "sql": "r.sound_value"},
-            {"key": "sound", "label": "Deteksi Suara", "type": "bool", "sql": "r.sound"},
-            {"key": "motor1", "label": "Motor 1 (PWM)", "type": "int", "sql": "r.motor1"},
-            {"key": "motor2", "label": "Motor 2 (PWM)", "type": "int", "sql": "r.motor2"},
-            {"key": "relay1", "label": "Relay 1 (Gas)", "type": "bool", "sql": "r.relay1"},
-            {"key": "relay2", "label": "Relay 2 (Lampu)", "type": "bool", "sql": "r.relay2"},
-            {"key": "mode", "label": "Mode", "type": "text", "sql": "r.mode"},
-            {"key": "comfort", "label": "Skor Kenyamanan", "type": "int", "sql": "r.comfort"},
-            {"key": "ts_iso", "label": "Timestamp ISO", "type": "text", "sql": "r.ts"},
+            {"key": "id", "label": "ID", "type": "int", "sql": "r.id", "editable": False},
+            {"key": "ts_wib", "label": "Waktu (WIB)", "type": "text", "sql": "r.ts", "editable": True},
+            {"key": "device_id", "label": "ID Perangkat", "type": "text", "sql": "r.device_id", "editable": True},
+            {"key": "device_name", "label": "Nama Ruangan", "type": "text", "sql": "COALESCE(d.name, r.device_id)", "editable": False},
+            {"key": "location", "label": "Lokasi", "type": "text", "sql": "COALESCE(d.location, '-')", "editable": False},
+            {"key": "temperature", "label": "Suhu (°C)", "type": "num", "sql": "r.temperature", "editable": True},
+            {"key": "humidity", "label": "Kelembapan (%)", "type": "num", "sql": "r.humidity", "editable": True},
+            {"key": "dht_ok", "label": "Status DHT", "type": "text", "sql": "r.dht_ok", "editable": True},
+            {"key": "gas", "label": "Gas MQ-2 (ADC)", "type": "int", "sql": "r.gas", "editable": True},
+            {"key": "light", "label": "Cahaya LDR (ADC)", "type": "int", "sql": "r.light", "editable": True},
+            {"key": "sound_value", "label": "Suara CZN-15E (ADC)", "type": "int", "sql": "r.sound_value", "editable": True},
+            {"key": "sound", "label": "Deteksi Suara", "type": "bool", "sql": "r.sound", "editable": True},
+            {"key": "motor1", "label": "Motor 1 (PWM)", "type": "int", "sql": "r.motor1", "editable": True},
+            {"key": "motor2", "label": "Motor 2 (PWM)", "type": "int", "sql": "r.motor2", "editable": True},
+            {"key": "relay1", "label": "Relay 1 (Gas)", "type": "bool", "sql": "r.relay1", "editable": True},
+            {"key": "relay2", "label": "Relay 2 (Lampu)", "type": "bool", "sql": "r.relay2", "editable": True},
+            {"key": "mode", "label": "Mode", "type": "text", "sql": "r.mode", "editable": True},
+            {"key": "comfort", "label": "Skor Kenyamanan", "type": "int", "sql": "r.comfort", "editable": True},
+            {"key": "ts_iso", "label": "Timestamp ISO", "type": "text", "sql": "r.ts", "editable": True},
         ],
         "default_sort": "ts_wib",
         "default_dir": "desc",
     },
     "events": {
+        "pk_fields": ["id"],
         "columns": [
-            {"key": "id", "label": "ID", "type": "int", "sql": "e.id"},
-            {"key": "ts_wib", "label": "Waktu (WIB)", "type": "text", "sql": "e.ts"},
-            {"key": "device_id", "label": "ID Perangkat", "type": "text", "sql": "e.device_id"},
-            {"key": "device_name", "label": "Nama Ruangan", "type": "text", "sql": "COALESCE(d.name, e.device_id)"},
-            {"key": "kind", "label": "Jenis", "type": "text", "sql": "e.kind"},
-            {"key": "message", "label": "Pesan", "type": "text", "sql": "e.message"},
-            {"key": "ts_iso", "label": "Timestamp ISO", "type": "text", "sql": "e.ts"},
+            {"key": "id", "label": "ID", "type": "int", "sql": "e.id", "editable": False},
+            {"key": "ts_wib", "label": "Waktu (WIB)", "type": "text", "sql": "e.ts", "editable": True},
+            {"key": "device_id", "label": "ID Perangkat", "type": "text", "sql": "e.device_id", "editable": True},
+            {"key": "device_name", "label": "Nama Ruangan", "type": "text", "sql": "COALESCE(d.name, e.device_id)", "editable": False},
+            {"key": "kind", "label": "Jenis", "type": "text", "sql": "e.kind", "editable": True},
+            {"key": "message", "label": "Pesan", "type": "text", "sql": "e.message", "editable": True},
+            {"key": "ts_iso", "label": "Timestamp ISO", "type": "text", "sql": "e.ts", "editable": True},
         ],
         "default_sort": "ts_wib",
         "default_dir": "desc",
     },
     "devices": {
+        "pk_fields": ["device_id"],
         "columns": [
-            {"key": "device_id", "label": "ID Perangkat", "type": "text", "sql": "device_id"},
-            {"key": "name", "label": "Nama Ruangan", "type": "text", "sql": "name"},
-            {"key": "location", "label": "Lokasi", "type": "text", "sql": "location"},
-            {"key": "enabled", "label": "Aktif", "type": "bool", "sql": "enabled"},
-            {"key": "auth_token", "label": "Auth Token", "type": "text", "sql": "auth_token"},
-            {"key": "last_rssi", "label": "RSSI (dBm)", "type": "int", "sql": "last_rssi"},
-            {"key": "last_seen_wib", "label": "Terakhir Terlihat", "type": "text", "sql": "last_seen"},
-            {"key": "readings_count", "label": "Jumlah Readings", "type": "int", "sql": "readings_count"},
-            {"key": "created_at_wib", "label": "Dibuat", "type": "text", "sql": "created_at"},
+            {"key": "device_id", "label": "ID Perangkat", "type": "text", "sql": "device_id", "editable": False},
+            {"key": "name", "label": "Nama Ruangan", "type": "text", "sql": "name", "editable": True},
+            {"key": "location", "label": "Lokasi", "type": "text", "sql": "location", "editable": True},
+            {"key": "enabled", "label": "Aktif", "type": "bool", "sql": "enabled", "editable": True},
+            {"key": "auth_token", "label": "Auth Token", "type": "text", "sql": "auth_token", "editable": True},
+            {"key": "last_rssi", "label": "RSSI (dBm)", "type": "int", "sql": "last_rssi", "editable": True},
+            {"key": "last_seen_wib", "label": "Terakhir Terlihat", "type": "text", "sql": "last_seen", "editable": False},
+            {"key": "readings_count", "label": "Jumlah Readings", "type": "int", "sql": "readings_count", "editable": False},
+            {"key": "created_at_wib", "label": "Dibuat", "type": "text", "sql": "created_at", "editable": False},
         ],
         "default_sort": "device_id",
         "default_dir": "asc",
     },
     "device_settings": {
+        "pk_fields": ["device_id", "key"],
         "columns": [
-            {"key": "device_id", "label": "ID Perangkat", "type": "text", "sql": "device_id"},
-            {"key": "key", "label": "Kunci", "type": "text", "sql": "key"},
-            {"key": "value", "label": "Nilai (JSONB)", "type": "text", "sql": "value::text"},
-            {"key": "updated_at_wib", "label": "Diperbarui", "type": "text", "sql": "updated_at"},
+            {"key": "device_id", "label": "ID Perangkat", "type": "text", "sql": "device_id", "editable": False},
+            {"key": "key", "label": "Kunci", "type": "text", "sql": "key", "editable": False},
+            {"key": "value", "label": "Nilai (JSONB)", "type": "text", "sql": "value::text", "editable": True},
+            {"key": "updated_at_wib", "label": "Diperbarui", "type": "text", "sql": "updated_at", "editable": False},
         ],
         "default_sort": "device_id",
         "default_dir": "asc",
@@ -1290,6 +1304,7 @@ async def _fetch_sheet_data(
 
     return {
         "table": table,
+        "pk_fields": spec["pk_fields"],
         "total": table_counts[table],
         "filtered_total": filtered_total,
         "table_counts": table_counts,
@@ -1297,7 +1312,10 @@ async def _fetch_sheet_data(
         "offset": offset,
         "sort_by": active_sort,
         "sort_dir": active_dir,
-        "columns": [{"key": c["key"], "label": c["label"], "type": c["type"]} for c in spec["columns"]],
+        "columns": [
+            {"key": c["key"], "label": c["label"], "type": c["type"], "editable": bool(c.get("editable"))}
+            for c in spec["columns"]
+        ],
         "rows": rows,
     }
 
@@ -1348,6 +1366,228 @@ async def db_sheet_csv(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{fname}"'},
     )
+
+
+class SheetRowPatch(BaseModel):
+    table: Literal["readings", "events", "devices", "device_settings"]
+    pk: dict[str, Any]
+    updates: dict[str, Any]
+
+
+def _is_blank_cell(val: Any) -> bool:
+    return val is None or (isinstance(val, str) and val.strip() in ("", "-", "–", "null", "NULL"))
+
+
+def _parse_bool_cell(val: Any, field: str) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)) and val in (0, 1):
+        return bool(val)
+    s = str(val or "").strip().lower()
+    if s in ("1", "true", "ya", "yes", "on", "normal", "aktif"):
+        return True
+    if s in ("0", "false", "tidak", "no", "off", "error", "nonaktif"):
+        return False
+    raise HTTPException(400, f"Nilai boolean tidak valid untuk '{field}': {val}")
+
+
+def _parse_int_cell(val: Any, field: str, lo: Optional[int] = None, hi: Optional[int] = None) -> Optional[int]:
+    if _is_blank_cell(val):
+        return None
+    try:
+        n = int(round(float(str(val).strip().replace(",", "."))))
+    except Exception:
+        raise HTTPException(400, f"Nilai bilangan bulat tidak valid untuk '{field}': {val}")
+    if lo is not None and n < lo:
+        raise HTTPException(400, f"Nilai '{field}' minimal {lo}")
+    if hi is not None and n > hi:
+        raise HTTPException(400, f"Nilai '{field}' maksimal {hi}")
+    return n
+
+
+def _parse_float_cell(val: Any, field: str, lo: Optional[float] = None, hi: Optional[float] = None) -> Optional[float]:
+    if _is_blank_cell(val):
+        return None
+    try:
+        n = float(str(val).strip().replace(",", "."))
+    except Exception:
+        raise HTTPException(400, f"Nilai angka tidak valid untuk '{field}': {val}")
+    if lo is not None and n < lo:
+        raise HTTPException(400, f"Nilai '{field}' minimal {lo}")
+    if hi is not None and n > hi:
+        raise HTTPException(400, f"Nilai '{field}' maksimal {hi}")
+    return n
+
+
+def _parse_ts_cell(val: Any, field: str) -> datetime.datetime:
+    s = str(val or "").strip()
+    if not s:
+        raise HTTPException(400, f"Timestamp '{field}' tidak boleh kosong")
+    local_tz = datetime.datetime.now().astimezone().tzinfo
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=local_tz)
+        return dt
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.datetime.strptime(s, fmt).replace(tzinfo=local_tz)
+        except Exception:
+            continue
+    raise HTTPException(400, f"Format tanggal/waktu tidak valid untuk '{field}': {val}")
+
+
+def _parse_mode_cell(val: Any) -> str:
+    s = str(val or "").strip().lower()
+    if s in ("auto", "otomatis"):
+        return "auto"
+    if s in ("manual",):
+        return "manual"
+    raise HTTPException(400, f"Mode harus 'auto' (Otomatis) atau 'manual': {val}")
+
+
+@app.patch("/api/db/sheet/row")
+async def update_sheet_row(body: SheetRowPatch):
+    """Edit satu baris pada tabel database dari Mode Sheet."""
+    if not body.updates:
+        raise HTTPException(400, "Tidak ada kolom yang diubah")
+
+    table = body.table
+    pk = body.pk or {}
+    updates = body.updates
+    set_parts: list[str] = []
+    params: list[Any] = []
+
+    def add_set(col_sql: str, val: Any, cast: str = ""):
+        params.append(val)
+        set_parts.append(f"{col_sql} = ${len(params)}{cast}")
+
+    if table == "readings":
+        row_id = _parse_int_cell(pk.get("id"), "id", lo=1)
+        if row_id is None:
+            raise HTTPException(400, "Primary key 'id' wajib diisi")
+        ts_val = updates.get("ts_iso") if "ts_iso" in updates else updates.get("ts_wib")
+        if "ts_iso" in updates or "ts_wib" in updates:
+            add_set("ts", _parse_ts_cell(ts_val, "ts"))
+        if "device_id" in updates:
+            add_set("device_id", check_device_id(str(updates["device_id"])))
+        if "temperature" in updates:
+            add_set("temperature", _parse_float_cell(updates["temperature"], "temperature", -50, 150))
+        if "humidity" in updates:
+            add_set("humidity", _parse_float_cell(updates["humidity"], "humidity", 0, 100))
+        if "dht_ok" in updates:
+            add_set("dht_ok", _parse_bool_cell(updates["dht_ok"], "dht_ok"))
+        if "gas" in updates:
+            add_set("gas", _parse_int_cell(updates["gas"], "gas", 0, 10000))
+        if "light" in updates:
+            add_set("light", _parse_int_cell(updates["light"], "light", 0, 10000))
+        if "sound_value" in updates:
+            add_set("sound_value", _parse_int_cell(updates["sound_value"], "sound_value", 0, 10000))
+        if "sound" in updates:
+            add_set("sound", _parse_bool_cell(updates["sound"], "sound"))
+        if "motor1" in updates:
+            add_set("motor1", _parse_int_cell(updates["motor1"], "motor1", 0, 255) or 0)
+        if "motor2" in updates:
+            add_set("motor2", _parse_int_cell(updates["motor2"], "motor2", 0, 255) or 0)
+        if "relay1" in updates:
+            add_set("relay1", _parse_bool_cell(updates["relay1"], "relay1"))
+        if "relay2" in updates:
+            add_set("relay2", _parse_bool_cell(updates["relay2"], "relay2"))
+        if "mode" in updates:
+            add_set("mode", _parse_mode_cell(updates["mode"]))
+        if "comfort" in updates:
+            add_set("comfort", _parse_int_cell(updates["comfort"], "comfort", 0, 100))
+        if not set_parts:
+            raise HTTPException(400, "Tidak ada kolom valid yang dapat diubah pada tabel readings")
+        params.append(row_id)
+        res = await state.pool.execute(
+            f"UPDATE readings SET {', '.join(set_parts)} WHERE id = ${len(params)}", *params
+        )
+        if res == "UPDATE 0":
+            raise HTTPException(404, f"Baris readings id={row_id} tidak ditemukan")
+        return {"ok": True, "table": table, "pk": {"id": row_id}}
+
+    if table == "events":
+        row_id = _parse_int_cell(pk.get("id"), "id", lo=1)
+        if row_id is None:
+            raise HTTPException(400, "Primary key 'id' wajib diisi")
+        ts_val = updates.get("ts_iso") if "ts_iso" in updates else updates.get("ts_wib")
+        if "ts_iso" in updates or "ts_wib" in updates:
+            add_set("ts", _parse_ts_cell(ts_val, "ts"))
+        if "device_id" in updates:
+            add_set("device_id", check_device_id(str(updates["device_id"])))
+        if "kind" in updates:
+            add_set("kind", str(updates["kind"] or "").strip() or "info")
+        if "message" in updates:
+            add_set("message", str(updates["message"] or ""))
+        if not set_parts:
+            raise HTTPException(400, "Tidak ada kolom valid yang dapat diubah pada tabel events")
+        params.append(row_id)
+        res = await state.pool.execute(
+            f"UPDATE events SET {', '.join(set_parts)} WHERE id = ${len(params)}", *params
+        )
+        if res == "UPDATE 0":
+            raise HTTPException(404, f"Baris events id={row_id} tidak ditemukan")
+        return {"ok": True, "table": table, "pk": {"id": row_id}}
+
+    if table == "devices":
+        dev_id = check_device_id(str(pk.get("device_id") or ""))
+        if "name" in updates:
+            add_set("name", str(updates["name"] or "").strip() or dev_id)
+        if "location" in updates:
+            loc_raw = updates["location"]
+            loc = None if _is_blank_cell(loc_raw) else str(loc_raw).strip()
+            add_set("location", loc)
+        if "enabled" in updates:
+            add_set("enabled", _parse_bool_cell(updates["enabled"], "enabled"))
+        if "auth_token" in updates:
+            tok_raw = updates["auth_token"]
+            tok = None if _is_blank_cell(tok_raw) else str(tok_raw).strip()
+            add_set("auth_token", tok)
+            add_set("pairing_hash", hash_key(tok) if tok else None)
+        if "last_rssi" in updates:
+            add_set("last_rssi", _parse_int_cell(updates["last_rssi"], "last_rssi", -150, 20))
+        if not set_parts:
+            raise HTTPException(400, "Tidak ada kolom valid yang dapat diubah pada tabel devices")
+        set_parts.append("updated_at = now()")
+        params.append(dev_id)
+        res = await state.pool.execute(
+            f"UPDATE devices SET {', '.join(set_parts)} WHERE device_id = ${len(params)}", *params
+        )
+        if res == "UPDATE 0":
+            raise HTTPException(404, f"Perangkat '{dev_id}' tidak ditemukan")
+        await broadcast({"type": "device", "device_id": dev_id})
+        return {"ok": True, "table": table, "pk": {"device_id": dev_id}}
+
+    # device_settings
+    dev_id = check_device_id(str(pk.get("device_id") or ""))
+    s_key = str(pk.get("key") or "").strip()
+    if not s_key:
+        raise HTTPException(400, "Primary key 'key' wajib diisi")
+    if "value" not in updates:
+        raise HTTPException(400, "Kolom yang dapat diubah pada device_settings hanya 'value'")
+    raw_val = updates["value"]
+    if isinstance(raw_val, str):
+        try:
+            parsed_json = json.loads(raw_val)
+        except Exception as exc:
+            raise HTTPException(400, f"Nilai JSONB tidak valid: {exc}")
+    else:
+        parsed_json = raw_val
+    add_set("value", json.dumps(parsed_json), "::jsonb")
+    set_parts.append("updated_at = now()")
+    params.extend([dev_id, s_key])
+    res = await state.pool.execute(
+        f"UPDATE device_settings SET {', '.join(set_parts)} WHERE device_id = ${len(params) - 1} AND key = ${len(params)}",
+        *params,
+    )
+    if res == "UPDATE 0":
+        raise HTTPException(404, f"Setting ({dev_id}, {s_key}) tidak ditemukan")
+    if s_key == "cfg" and isinstance(parsed_json, dict) and dev_id in state.devices:
+        state.devices[dev_id].cfg = parsed_json
+    return {"ok": True, "table": table, "pk": {"device_id": dev_id, "key": s_key}}
 
 
 @app.get("/api/devices")

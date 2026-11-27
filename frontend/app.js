@@ -8,8 +8,47 @@
   const DEF = { temp: 30, hum: 75, gas: 1800, ldr: 1500, snd: 1800, sp1: 180, sp2: 180 };
   const ZONE = { t: [23, 27], h: [40, 60] };
   const FACTORS = [['temp', 'Suhu'], ['hum', 'Kelembapan'], ['gas', 'Udara'], ['ldr', 'Cahaya'], ['snd', 'Suara']];
-  const st = { latest: null, online: false, ws: false, range: 60, cfgFilled: false, device: null, devices: [] };
+  const st = { latest: null, online: false, ws: false, range: 60, cfgFilled: false, device: null, devices: [], apiBase: '' };
   const dbs = { data: null, timer: null, interval: 3000, loading: false, device: null, deviceIds: '', lastFetch: 0 };
+  const API_STORAGE_KEY = 'smartroom_api_base';
+  function normalizeApiBase(raw) {
+    const s = String(raw || '').trim().replace(/\/+$/, '');
+    if (!s) return '';
+    try {
+      const u = new URL(s);
+      if (u.protocol === 'http:' || u.protocol === 'https:') return u.origin + (u.pathname === '/' ? '' : u.pathname.replace(/\/+$/, ''));
+    } catch (e) {}
+    return '';
+  }
+  (function initApiBase() {
+    try {
+      const qp = new URLSearchParams(location.search).get('api');
+      if (qp !== null) {
+        if (['local', 'reset', 'clear', 'none', ''].includes(qp.trim().toLowerCase())) {
+          localStorage.removeItem(API_STORAGE_KEY);
+          st.apiBase = '';
+        } else {
+          const norm = normalizeApiBase(qp);
+          if (norm) {
+            localStorage.setItem(API_STORAGE_KEY, norm);
+            st.apiBase = norm;
+          }
+        }
+      }
+      if (!st.apiBase) {
+        const saved = localStorage.getItem(API_STORAGE_KEY) || window.SMARTROOM_API_BASE || '';
+        st.apiBase = normalizeApiBase(saved);
+      }
+    } catch (e) {}
+  })();
+  const apiUrl = path => (st.apiBase ? st.apiBase + path : path);
+  const wsUrl = path => {
+    if (st.apiBase) {
+      const u = new URL(st.apiBase);
+      return (u.protocol === 'https:' ? 'wss://' : 'ws://') + u.host + path;
+    }
+    return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + path;
+  };
   const numFmt = new Intl.NumberFormat('id-ID');
   const num = v => (v == null || isNaN(v)) ? '–' : numFmt.format(Number(v));
   const dbClock = ts => {
@@ -35,8 +74,9 @@
     return rows[0] ? rows[0].device_id : null;
   };
   const withDevice = url => {
-    if (!st.device) return url;
-    return url + (url.includes('?') ? '&' : '?') + 'device_id=' + encodeURIComponent(st.device);
+    const u = apiUrl(url);
+    if (!st.device) return u;
+    return u + (u.includes('?') ? '&' : '?') + 'device_id=' + encodeURIComponent(st.device);
   };
 
   let toastT;
@@ -168,7 +208,7 @@
 
   async function loadDevices() {
     try {
-      const rows = await (await fetch('/api/devices')).json();
+      const rows = await (await fetch(apiUrl('/api/devices'))).json();
       if (!Array.isArray(rows)) return;
       st.devices = rows;
       if (!st.device || !rows.some(d => d.device_id === st.device)) {
@@ -374,10 +414,22 @@
   }
 
   /* ------------------------------------------------------------ websocket */
+  let activeWs = null;
+  let wsReconnectT = null;
   function connect() {
-    const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+    clearTimeout(wsReconnectT);
+    if (activeWs) {
+      try { activeWs.onclose = null; activeWs.close(); } catch (e) {}
+      activeWs = null;
+    }
+    const ws = new WebSocket(wsUrl('/ws'));
+    activeWs = ws;
     ws.onopen = () => { st.ws = true; setConn(); loadDevices(); };
-    ws.onclose = () => { st.ws = false; setConn(); setTimeout(connect, 2000); };
+    ws.onclose = () => {
+      if (activeWs !== ws) return;
+      st.ws = false; setConn();
+      wsReconnectT = setTimeout(connect, 2000);
+    };
     ws.onmessage = e => {
       const m = JSON.parse(e.data);
       if (m.type === 'hello') {
@@ -560,7 +612,7 @@
       else params.set('hours', '24');
     }
 
-    const finalUrl = '/api/export.csv?' + params.toString();
+    const finalUrl = apiUrl('/api/export.csv?' + params.toString());
     btn.href = finalUrl;
 
     // Ringkasan Teks
@@ -820,7 +872,7 @@
     if (!force && $('#v-database').hidden) return;
     dbs.loading = true;
     try {
-      const r = await fetch('/api/db/overview?limit=15', { cache: 'no-store' });
+      const r = await fetch(apiUrl('/api/db/overview?limit=15'), { cache: 'no-store' });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const data = await r.json();
       dbs.data = data;
@@ -894,9 +946,11 @@
     total: 0,
     filteredTotal: 0,
     columns: [],
+    pkFields: [],
     rows: [],
     activeRow: -1,
     activeCol: -1,
+    editingRowIdx: -1,
     loading: false,
     searchTimer: null,
   };
@@ -936,7 +990,7 @@
       if (sheet.start) p.set('start_date', sheet.start);
       if (sheet.end) p.set('end_date', sheet.end);
       if (!sheet.start && !sheet.end) p.set('hours', '0');
-      btn.href = '/api/export.csv?' + p.toString();
+      btn.href = apiUrl('/api/export.csv?' + p.toString());
     } else {
       const p = new URLSearchParams({ table: sheet.table });
       if (sheet.device && sheet.device !== 'all') p.set('device_id', sheet.device);
@@ -945,7 +999,7 @@
       if (sheet.q) p.set('q', sheet.q);
       if (sheet.sortBy) p.set('sort_by', sheet.sortBy);
       if (sheet.sortDir) p.set('sort_dir', sheet.sortDir);
-      btn.href = '/api/db/sheet.csv?' + p.toString();
+      btn.href = apiUrl('/api/db/sheet.csv?' + p.toString());
     }
   }
 
@@ -969,7 +1023,12 @@
       sheet.activeRow = -1;
       sheet.activeCol = -1;
       if ($('#sheetCellRef')) $('#sheetCellRef').textContent = 'A1';
-      if ($('#sheetCellVal')) $('#sheetCellVal').value = '';
+      if ($('#sheetCellVal')) {
+        $('#sheetCellVal').value = '';
+        $('#sheetCellVal').readOnly = true;
+      }
+      if ($('#sheetSaveCellBtn')) $('#sheetSaveCellBtn').disabled = true;
+      if ($('#sheetEditRowBtn')) $('#sheetEditRowBtn').disabled = true;
       return;
     }
 
@@ -980,7 +1039,13 @@
     const rawVal = row[col.key];
     const ref = `${colLetter(cIdx)}${sheet.offset + rIdx + 1}`;
     if ($('#sheetCellRef')) $('#sheetCellRef').textContent = ref;
-    if ($('#sheetCellVal')) $('#sheetCellVal').value = rawVal == null ? '' : String(rawVal);
+    if ($('#sheetCellVal')) {
+      $('#sheetCellVal').value = rawVal == null ? '' : String(rawVal);
+      $('#sheetCellVal').readOnly = !col.editable;
+      $('#sheetCellVal').title = col.editable ? 'Edit isi lalu tekan Enter atau klik Simpan Sel' : 'Kolom ini bersifat read-only';
+    }
+    if ($('#sheetSaveCellBtn')) $('#sheetSaveCellBtn').disabled = !col.editable;
+    if ($('#sheetEditRowBtn')) $('#sheetEditRowBtn').disabled = false;
 
     const td = tbl.querySelector(`tbody tr[data-r="${rIdx}"] td[data-c="${cIdx}"]`);
     if (td) {
@@ -1014,6 +1079,7 @@
     const tbl = $('#sheetTable');
     if (!tbl) return;
     sheet.columns = data.columns || [];
+    sheet.pkFields = data.pk_fields || [];
     sheet.rows = data.rows || [];
     sheet.total = data.total || 0;
     sheet.filteredTotal = data.filtered_total || 0;
@@ -1060,7 +1126,7 @@
           const disp = raw === null || raw === undefined || raw === '' ? '–' : String(raw);
           return `<td data-c="${cIdx}" class="${isNum ? 'num' : ''}" title="${esc(disp)}">${esc(disp)}</td>`;
         }).join('');
-        return `<tr data-r="${rIdx}"><td class="sheet-rn">${rn}</td>${cells}</tr>`;
+        return `<tr data-r="${rIdx}"><td class="sheet-rn"><div class="sheet-rn-inner"><span>${rn}</span><button type="button" class="sheet-row-edit-btn" data-edit-row="${rIdx}" title="Edit baris ${rn}">✏️</button></div></td>${cells}</tr>`;
       }).join('');
     }
 
@@ -1106,7 +1172,7 @@
         p.set('sort_by', sheet.sortBy);
         p.set('sort_dir', sheet.sortDir || 'desc');
       }
-      const res = await fetch('/api/db/sheet?' + p.toString(), { cache: 'no-store' });
+      const res = await fetch(apiUrl('/api/db/sheet?' + p.toString()), { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const data = await res.json();
       renderSheet(data);
@@ -1261,6 +1327,11 @@
 
   if ($('#sheetTable')) {
     $('#sheetTable').addEventListener('click', e => {
+      const editBtn = e.target.closest('button[data-edit-row]');
+      if (editBtn) {
+        openSheetEditModal(+editBtn.dataset.editRow);
+        return;
+      }
       const th = e.target.closest('thead tr.sheet-cols th[data-sort]');
       if (th) {
         const key = th.dataset.sort;
@@ -1286,8 +1357,174 @@
         const tr = td.closest('tr[data-r]');
         if (tr) {
           selectSheetCell(+tr.dataset.r, +td.dataset.c, false);
-          copyActiveSheetCell();
+          openSheetEditModal(+tr.dataset.r);
         }
+      }
+    });
+  }
+
+  function rowPrimaryKey(row) {
+    const pk = {};
+    const fields = sheet.pkFields && sheet.pkFields.length
+      ? sheet.pkFields
+      : (sheet.table === 'devices' ? ['device_id'] : sheet.table === 'device_settings' ? ['device_id', 'key'] : ['id']);
+    fields.forEach(k => { pk[k] = row[k]; });
+    return pk;
+  }
+
+  async function patchSheetRow(table, pk, updates) {
+    const res = await fetch(apiUrl('/api/db/sheet/row'), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ table, pk, updates }),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(j.detail || 'HTTP ' + res.status);
+    return j;
+  }
+
+  async function saveSingleSheetCell() {
+    if (sheet.activeRow < 0 || sheet.activeCol < 0) return;
+    const col = sheet.columns[sheet.activeCol];
+    const row = sheet.rows[sheet.activeRow];
+    if (!col || !row || !col.editable) {
+      toast('Kolom ini bersifat read-only', true);
+      return;
+    }
+    const val = $('#sheetCellVal') ? $('#sheetCellVal').value : '';
+    const rIdx = sheet.activeRow;
+    const cIdx = sheet.activeCol;
+    try {
+      await patchSheetRow(sheet.table, rowPrimaryKey(row), { [col.key]: val });
+      toast(`Sel ${colLetter(cIdx)}${sheet.offset + rIdx + 1} (${col.label}) diperbarui!`);
+      await loadSheet(false);
+      if (rIdx < sheet.rows.length && cIdx < sheet.columns.length) {
+        selectSheetCell(rIdx, cIdx, false);
+      }
+      if (sheet.table === 'devices') await loadDevices();
+    } catch (err) {
+      toast('Gagal menyimpan sel: ' + err.message, true);
+    }
+  }
+
+  const SHEET_SELECT_OPTIONS = {
+    mode: [['Otomatis', 'Otomatis (auto)'], ['Manual', 'Manual']],
+    relay1: [['ON', 'ON'], ['OFF', 'OFF']],
+    relay2: [['ON', 'ON'], ['OFF', 'OFF']],
+    sound: [['Ya', 'Ya'], ['Tidak', 'Tidak']],
+    dht_ok: [['Normal', 'Normal'], ['Error', 'Error']],
+    enabled: [['Ya', 'Ya (Aktif)'], ['Tidak', 'Tidak (Nonaktif)']],
+  };
+
+  function openSheetEditModal(rIdx) {
+    const modal = $('#sheetEditModal');
+    const fieldsEl = $('#sheetEditFields');
+    if (!modal || !fieldsEl || rIdx < 0 || rIdx >= sheet.rows.length) return;
+    sheet.editingRowIdx = rIdx;
+    const row = sheet.rows[rIdx];
+    const pk = rowPrimaryKey(row);
+    const pkText = Object.entries(pk).map(([k, v]) => `${k}=${v}`).join(', ');
+    if ($('#sheetEditTitle')) $('#sheetEditTitle').textContent = `✏️ Edit Baris · ${sheet.table}`;
+    if ($('#sheetEditSub')) $('#sheetEditSub').textContent = `Primary Key: ${pkText}`;
+
+    fieldsEl.innerHTML = sheet.columns.map(c => {
+      // Pada readings/events, ts_iso & ts_wib mengarah ke kolom ts yang sama; tampilkan ts_wib saja sebagai input waktu di modal
+      if ((sheet.table === 'readings' || sheet.table === 'events') && c.key === 'ts_iso') return '';
+      const rawVal = row[c.key];
+      let valStr = rawVal == null ? '' : String(rawVal);
+      if (sheet.table === 'devices' && (c.key === 'location' || c.key === 'auth_token') && valStr === '-') {
+        valStr = '';
+      }
+      const isFull = c.key === 'message' || c.key === 'value' || c.key === 'auth_token';
+      const ro = !c.editable;
+      let ctrl = '';
+      if (!ro && SHEET_SELECT_OPTIONS[c.key]) {
+        const opts = SHEET_SELECT_OPTIONS[c.key].map(([v, lbl]) =>
+          `<option value="${esc(v)}" ${v === valStr ? 'selected' : ''}>${esc(lbl)}</option>`
+        ).join('');
+        ctrl = `<select data-field="${esc(c.key)}">${opts}</select>`;
+      } else if (!ro && (c.key === 'value' || c.key === 'message')) {
+        let formatted = valStr;
+        if (c.key === 'value') {
+          try { formatted = JSON.stringify(JSON.parse(valStr), null, 2); } catch (e) {}
+        }
+        ctrl = `<textarea data-field="${esc(c.key)}">${esc(formatted)}</textarea>`;
+      } else {
+        const inputType = !ro && (c.type === 'int' || c.type === 'num') ? 'number' : 'text';
+        const stepAttr = !ro && c.type === 'num' ? 'step="0.1"' : (!ro && c.type === 'int' ? 'step="1"' : '');
+        ctrl = `<input type="${inputType}" ${stepAttr} data-field="${esc(c.key)}" value="${esc(valStr)}" ${ro ? 'disabled' : ''}>`;
+      }
+      return `<div class="sheet-edit-field${isFull ? ' full' : ''}">
+        <label>${esc(c.label)}${ro ? ' (read-only)' : ''}</label>
+        ${ctrl}
+      </div>`;
+    }).join('');
+
+    modal.hidden = false;
+  }
+
+  function closeSheetEditModal() {
+    if ($('#sheetEditModal')) $('#sheetEditModal').hidden = true;
+    sheet.editingRowIdx = -1;
+  }
+
+  if ($('#sheetSaveCellBtn')) $('#sheetSaveCellBtn').addEventListener('click', saveSingleSheetCell);
+  if ($('#sheetEditRowBtn')) {
+    $('#sheetEditRowBtn').addEventListener('click', () => {
+      if (sheet.activeRow >= 0) openSheetEditModal(sheet.activeRow);
+    });
+  }
+  if ($('#sheetCellVal')) {
+    $('#sheetCellVal').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !$('#sheetCellVal').readOnly) {
+        e.preventDefault();
+        saveSingleSheetCell();
+      }
+    });
+  }
+  if ($('#closeSheetEditBtn')) $('#closeSheetEditBtn').addEventListener('click', closeSheetEditModal);
+  if ($('#cancelSheetEditBtn')) $('#cancelSheetEditBtn').addEventListener('click', closeSheetEditModal);
+  if ($('#sheetEditModal')) {
+    $('#sheetEditModal').addEventListener('click', e => {
+      if (e.target === $('#sheetEditModal')) closeSheetEditModal();
+    });
+  }
+  if ($('#sheetEditForm')) {
+    $('#sheetEditForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const rIdx = sheet.editingRowIdx;
+      if (rIdx < 0 || rIdx >= sheet.rows.length) return;
+      const row = sheet.rows[rIdx];
+      const updates = {};
+      $$('#sheetEditFields [data-field]').forEach(el => {
+        if (el.disabled) return;
+        const key = el.dataset.field;
+        const nextVal = el.value;
+        let origVal = row[key] == null ? '' : String(row[key]);
+        if (sheet.table === 'devices' && (key === 'location' || key === 'auth_token') && origVal === '-') {
+          origVal = '';
+        }
+        if (key === 'value') {
+          try {
+            if (JSON.stringify(JSON.parse(nextVal)) === JSON.stringify(JSON.parse(origVal))) return;
+          } catch (err) {}
+        }
+        if (nextVal !== origVal) updates[key] = nextVal;
+      });
+      if (!Object.keys(updates).length) {
+        toast('Tidak ada perubahan nilai');
+        closeSheetEditModal();
+        return;
+      }
+      try {
+        await patchSheetRow(sheet.table, rowPrimaryKey(row), updates);
+        toast(`Baris ${sheet.table} berhasil diperbarui!`);
+        closeSheetEditModal();
+        await loadSheet(false);
+        if (rIdx < sheet.rows.length) selectSheetCell(rIdx, Math.max(0, sheet.activeCol), false);
+        if (sheet.table === 'devices') await loadDevices();
+      } catch (err) {
+        toast('Gagal menyimpan perubahan: ' + err.message, true);
       }
     });
   }
@@ -1390,7 +1627,7 @@
 
   async function loadNetwork() {
     try {
-      const res = await (await fetch('/api/network')).json();
+      const res = await (await fetch(apiUrl('/api/network'))).json();
       if (res) {
         if (res.local_ip && res.local_ip.startsWith('100.')) {
           if (!res.tailscale_ip) res.tailscale_ip = res.local_ip;
@@ -1682,7 +1919,7 @@
 
   async function loadPairingTable() {
     try {
-      const rows = await (await fetch('/api/devices')).json();
+      const rows = await (await fetch(apiUrl('/api/devices'))).json();
       if (!Array.isArray(rows)) return;
       st.devices = rows;
       fillDeviceSelect();
@@ -1694,7 +1931,7 @@
   async function deleteDevice(id) {
     if (!confirm(`Hapus / batalkan pairing perangkat "${id}"?`)) return;
     try {
-      const res = await fetch(`/api/devices/${encodeURIComponent(id)}?purge=true`, { method: 'DELETE' });
+      const res = await fetch(apiUrl(`/api/devices/${encodeURIComponent(id)}?purge=true`), { method: 'DELETE' });
       if (!res.ok) throw new Error((await res.json()).detail || res.status);
       toast(`Perangkat ${id} dihapus`);
       await loadDevices();
@@ -1827,7 +2064,7 @@
     };
     if (currentToken) updateModalSnippet(currentToken);
 
-    fetch(`/api/devices/${encodeURIComponent(devId)}`)
+    fetch(apiUrl(`/api/devices/${encodeURIComponent(devId)}`))
       .then(r => r.json())
       .then(d => {
         const tok = d.auth_token || d.device_key || currentToken;
@@ -1886,7 +2123,7 @@
       if (!devId) { toast('Device ID wajib diisi', true); return; }
 
       try {
-        const resp = await fetch('/api/devices', {
+        const resp = await fetch(apiUrl('/api/devices'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ device_id: devId, name: devName, location: devLoc, token: devToken })
@@ -1909,7 +2146,98 @@
     });
   }
 
+  /* ------------------------------------------------------------ server backend modal (Vercel / Tunnel) */
+  function isExternalStaticHost() {
+    const h = location.hostname || '';
+    if (!h || h === 'localhost' || h === '127.0.0.1' || h.endsWith('.local')) return false;
+    if (h.startsWith('10.') || h.startsWith('192.168.') || h.startsWith('100.')) return false;
+    if (h.endsWith('.trycloudflare.com')) return false;
+    return true;
+  }
+
+  function updateServerModalUi() {
+    const cur = $('#serverCurrentUrl');
+    const inp = $('#serverUrlInput');
+    if (cur) cur.textContent = st.apiBase || 'Origin lokal (relatif /api)';
+    if (inp) inp.value = st.apiBase || '';
+  }
+
+  function openServerModal() {
+    const modal = $('#serverModal');
+    if (!modal) return;
+    updateServerModalUi();
+    if ($('#serverTestMsg')) $('#serverTestMsg').textContent = '';
+    modal.hidden = false;
+  }
+
+  function closeServerModal() {
+    if ($('#serverModal')) $('#serverModal').hidden = true;
+  }
+
+  async function applyApiBase(nextBase) {
+    st.apiBase = nextBase || '';
+    try {
+      if (st.apiBase) localStorage.setItem(API_STORAGE_KEY, st.apiBase);
+      else localStorage.removeItem(API_STORAGE_KEY);
+    } catch (e) {}
+    updateServerModalUi();
+    updateExport();
+    updateSheetCsvLink();
+    connect();
+    await loadDevices();
+    await loadNetwork();
+    if (!$('#v-database').hidden) loadDatabase(true);
+    if (!$('#v-riwayat').hidden) loadTable();
+  }
+
+  if ($('#serverBtn')) $('#serverBtn').addEventListener('click', openServerModal);
+  if ($('#closeServerModalBtn')) $('#closeServerModalBtn').addEventListener('click', closeServerModal);
+  if ($('#okServerModalBtn')) $('#okServerModalBtn').addEventListener('click', closeServerModal);
+  if ($('#serverModal')) {
+    $('#serverModal').addEventListener('click', e => {
+      if (e.target === $('#serverModal')) closeServerModal();
+    });
+  }
+  if ($('#resetServerBtn')) {
+    $('#resetServerBtn').addEventListener('click', async () => {
+      await applyApiBase('');
+      if ($('#serverTestMsg')) $('#serverTestMsg').textContent = 'Kembali memakai origin lokal.';
+      toast('Backend diarahkan ke origin lokal');
+      closeServerModal();
+    });
+  }
+  if ($('#saveServerBtn')) {
+    $('#saveServerBtn').addEventListener('click', async () => {
+      const raw = $('#serverUrlInput') ? $('#serverUrlInput').value : '';
+      const norm = normalizeApiBase(raw);
+      const msgEl = $('#serverTestMsg');
+      if (!norm) {
+        if (msgEl) msgEl.textContent = 'URL tidak valid. Contoh: https://nama-tunnel.trycloudflare.com';
+        toast('Masukkan URL HTTP/HTTPS yang valid', true);
+        return;
+      }
+      if (msgEl) msgEl.textContent = 'Menguji koneksi ke ' + norm + '/api/status ...';
+      try {
+        const res = await fetch(norm + '/api/status', { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        await res.json();
+        await applyApiBase(norm);
+        if (msgEl) msgEl.textContent = 'Terhubung ke ' + norm;
+        toast('Terhubung ke backend: ' + norm);
+        closeServerModal();
+      } catch (err) {
+        if (msgEl) msgEl.textContent = 'Gagal terhubung: ' + err.message;
+        toast('Gagal menghubungi server backend: ' + err.message, true);
+      }
+    });
+  }
+
   /* ------------------------------------------------------------ start */
   setupDbAutoRefresh();
   route(); setConn(); setupExportEvents(); updateExport(); loadDevices(); connect(); loadNetwork();
+  if (isExternalStaticHost() && !st.apiBase) {
+    setTimeout(() => {
+      toast('Atur URL Backend Cloudflare Tunnel lewat tombol 🌐 di kanan atas', true);
+    }, 600);
+  }
 })();
