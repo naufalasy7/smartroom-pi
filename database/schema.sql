@@ -106,6 +106,7 @@ CREATE TABLE public.readings (
     light integer,
     sound boolean,
     sound_value integer,
+    sound_db real,
     motor1 smallint,
     motor2 smallint,
     relay1 boolean,

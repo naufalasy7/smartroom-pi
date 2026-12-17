@@ -12,7 +12,7 @@
     document.documentElement.dataset.theme = t;
   })();
 </script>
-<link rel="stylesheet" href="style.css?v=3.3">
+<link rel="stylesheet" href="style.css?v=3.6">
 </head>
 <body>
 <header class="top">
@@ -34,6 +34,9 @@
       <span class="sr">Pilih perangkat</span>
       <select id="deviceSel" aria-label="Pilih perangkat"></select>
     </label>
+    <button id="editRoomBtn" class="icon-btn" aria-label="Edit ruangan perangkat terpilih" title="Edit nama &amp; lokasi ruangan perangkat terpilih">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+    </button>
     <span id="conn" class="pill" role="status"><i></i><span>Menghubungkan…</span></span>
     <button id="serverBtn" class="icon-btn" aria-label="Pengaturan URL Server Backend" title="Pengaturan Server Backend (Vercel / Cloudflare Tunnel)">
       <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>
@@ -88,19 +91,19 @@
         <div class="meter"><i data-bar></i></div>
       </article>
       <article class="tile" id="tile-gas">
-        <span class="lbl">Gas (MQ-2)</span>
+        <span class="lbl">Gas (MQ-135)</span>
         <strong class="val"><span data-v>–</span><small>ADC</small></strong>
         <span class="chip" data-chip>–</span>
         <div class="meter"><i data-bar></i></div>
       </article>
       <article class="tile" id="tile-ldr">
-        <span class="lbl">Cahaya (LDR)</span>
+        <span class="lbl">Cahaya</span>
         <strong class="val"><span data-v>–</span><small>ADC</small></strong>
         <span class="chip" data-chip>–</span>
         <div class="meter"><i data-bar></i></div>
       </article>
       <article class="tile" id="tile-snd">
-        <span class="lbl">Suara (CZN-15E)</span>
+        <span class="lbl">Suara</span>
         <strong class="val"><span data-v>–</span><small data-u>ADC</small></strong>
         <span class="chip" data-chip>–</span>
         <div class="meter"><i data-bar></i></div>
@@ -113,7 +116,6 @@
     </div>
     <div class="acts">
       <article class="act" id="act-m1"><span class="dot"></span><div><b>Kipas suhu</b><small>Motor 1</small></div><span class="state" data-s>–</span></article>
-      <article class="act" id="act-m2"><span class="dot"></span><div><b>Kipas kelembapan</b><small>Motor 2</small></div><span class="state" data-s>–</span></article>
       <article class="act" id="act-r1"><span class="dot"></span><div><b>Ventilasi gas</b><small>Relay 1</small></div><span class="state" data-s>–</span></article>
       <article class="act" id="act-r2"><span class="dot"></span><div><b>Lampu</b><small>Relay 2</small></div><span class="state" data-s>–</span></article>
     </div>
@@ -205,7 +207,7 @@
         <div class="card-head"><h2>Pembacaan terbaru</h2><span class="muted">100 data terakhir</span></div>
         <div class="table-wrap">
           <table id="tbl">
-            <thead><tr><th>Waktu</th><th>Mode</th><th>Suhu</th><th>Lembap</th><th>Gas</th><th>Cahaya</th><th>Suara</th><th>M1</th><th>M2</th><th>R1</th><th>R2</th><th>Skor</th></tr></thead>
+            <thead><tr><th>Waktu</th><th>Mode</th><th>Suhu</th><th>Lembap</th><th>Gas</th><th>Cahaya</th><th>Suara</th><th>M1</th><th>R1</th><th>R2</th><th>Skor</th></tr></thead>
             <tbody></tbody>
           </table>
         </div>
@@ -232,8 +234,6 @@
           <legend class="sr">Kontrol manual</legend>
           <div class="row"><label for="m1">Kipas suhu (Motor 1)</label><output id="o1">0</output></div>
           <input type="range" id="m1" min="0" max="255" value="0">
-          <div class="row"><label for="m2">Kipas kelembapan (Motor 2)</label><output id="o2">0</output></div>
-          <input type="range" id="m2" min="0" max="255" value="0">
           <label class="switch"><input type="checkbox" id="r1"><span></span>Ventilasi gas (Relay 1)</label>
           <label class="switch"><input type="checkbox" id="r2"><span></span>Lampu (Relay 2)</label>
         </fieldset>
@@ -243,12 +243,10 @@
         <div class="card-head"><h2>Ambang batas otomatis</h2></div>
         <form id="cfgForm" class="cfg" autocomplete="off">
           <label>Kipas suhu menyala di atas <span class="in"><input type="number" id="c-temp" step="0.5" min="10" max="60"><small>°C</small></span></label>
-          <label>Kipas kelembapan menyala di atas <span class="in"><input type="number" id="c-hum" step="1" min="10" max="100"><small>%</small></span></label>
           <label>Ventilasi menyala jika gas di atas <span class="in"><input type="number" id="c-gas" step="10" min="0" max="4095"><small>ADC</small></span></label>
           <label>Lampu menyala jika cahaya di bawah <span class="in"><input type="number" id="c-ldr" step="10" min="0" max="4095"><small>ADC</small></span></label>
           <label>Deteksi suara jika di atas <span class="in"><input type="number" id="c-snd" step="50" min="0" max="4095"><small>ADC</small></span></label>
           <label>Kecepatan Motor 1 <span class="in"><input type="number" id="c-sp1" step="5" min="0" max="255"><small>PWM</small></span></label>
-          <label>Kecepatan Motor 2 <span class="in"><input type="number" id="c-sp2" step="5" min="0" max="255"><small>PWM</small></span></label>
           <button class="btn primary" type="submit">Simpan ke ESP32</button>
         </form>
         <p class="muted note">Nilai disimpan di server dan dikirim ulang otomatis kalau ESP32 restart.</p>
@@ -439,8 +437,27 @@
           </select>
         </label>
         <button type="button" id="dbRefreshBtn" class="btn">Muat Ulang</button>
+        <button type="button" id="dbFreezeBtn" class="btn" title="Hentikan auto refresh agar data live tidak menimpa tampilan">⏸ Bekukan Live</button>
+        <button type="button" id="dbCustomBtn" class="btn">🔍 Lihat Data Khusus</button>
         <button type="button" id="openSheetBtn" class="btn primary">📊 Tampilkan Data Lengkap</button>
+        <button type="button" id="dbWipeBtn" class="btn danger" title="Kosongkan semua isi database atau hapus seluruh tabel">💥 Hapus Seluruh DB</button>
       </div>
+    </div>
+
+    <div id="dbFrozenBar" class="db-frozen-bar" hidden>
+      <div>
+        <b>🧊 Mode data khusus / beku</b>
+        <span id="dbFrozenAt" class="muted">Data live dihentikan sementara agar tampilan tidak tertimpa data baru.</span>
+      </div>
+      <button type="button" id="dbResumeBtn" class="btn">▶ Lanjutkan Live</button>
+    </div>
+
+    <div id="dbMissingCoreBar" class="db-frozen-bar db-warn-bar" hidden>
+      <div>
+        <b>⚠️ Beberapa tabel inti sistem belum ada</b>
+        <span id="dbMissingCoreList" class="muted">–</span>
+      </div>
+      <button type="button" id="dbRestoreCoreBtn" class="btn primary">🔧 Buat Ulang Tabel Sistem</button>
     </div>
 
     <div class="db-stats" id="dbStats">
@@ -455,8 +472,8 @@
         </div>
         <div class="table-wrap db-table-wrap">
           <table id="dbTables">
-            <thead><tr><th>Tabel</th><th>Baris</th><th>Ukuran</th><th>Kolom</th></tr></thead>
-            <tbody><tr><td colspan="4" class="muted">Memuat…</td></tr></tbody>
+            <thead><tr><th>Tabel</th><th>Baris</th><th>Ukuran</th><th>Kolom</th><th>Aksi</th></tr></thead>
+            <tbody><tr><td colspan="5" class="muted">Memuat…</td></tr></tbody>
           </table>
         </div>
       </article>
@@ -473,20 +490,49 @@
       </article>
     </div>
 
+    <article class="card db-card-gap" id="dbCustomCard" hidden>
+      <div class="card-head">
+        <div>
+          <h2>🔍 Hasil Data Khusus</h2>
+          <span class="muted" id="dbCustomMeta">–</span>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <a id="dbCustomCsvBtn" class="btn" href="#" download>⬇ Ekspor CSV</a>
+          <button type="button" id="dbCustomCloseBtn" class="btn">✕ Tutup &amp; Live</button>
+        </div>
+      </div>
+      <div class="table-wrap db-custom-wrap">
+        <table id="dbCustomTable">
+          <thead></thead>
+          <tbody><tr><td class="muted">Belum ada query.</td></tr></tbody>
+        </table>
+      </div>
+      <p class="muted db-custom-note">Tampilan ini adalah snapshot hasil filter. Data live dihentikan sementara agar baris yang sedang Anda lihat tidak tertimpa data baru.</p>
+    </article>
+
     <article class="card db-card-gap">
       <div class="card-head">
         <div>
-          <h2>Pembacaan Terbaru (Semua Perangkat)</h2>
+          <h2>Pembacaan Terbaru · <span id="dbReadingsRoom">Ruangan</span></h2>
           <span class="muted" id="dbUpdatedAt">–</span>
         </div>
-        <button type="button" id="openSheetReadingsBtn" class="btn primary" style="padding:6px 12px; font-size:12.5px;">📊 Lihat Semua Riwayat (Mode Sheet)</button>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <select id="dbReadingsDev" aria-label="Pilih ruangan untuk pembacaan terbaru"></select>
+          <select id="dbOverviewLimit" aria-label="Jumlah baris ringkasan" title="Jumlah baris yang ditampilkan di ringkasan">
+            <option value="15">15 baris</option>
+            <option value="50" selected>50 baris</option>
+            <option value="100">100 baris</option>
+            <option value="250">250 baris</option>
+          </select>
+          <button type="button" id="openSheetReadingsBtn" class="btn primary" style="padding:6px 12px; font-size:12.5px;">📊 Lihat Semua Riwayat (Mode Sheet)</button>
+        </div>
       </div>
       <div class="table-wrap">
         <table id="dbReadings">
           <thead>
-            <tr><th>Waktu</th><th>Perangkat</th><th>Suhu</th><th>Lembap</th><th>Gas</th><th>LDR</th><th>Suara</th><th>M1</th><th>M2</th><th>R1</th><th>R2</th><th>Mode</th><th>Skor</th></tr>
+            <tr><th>Waktu</th><th>Perangkat</th><th>Suhu</th><th>Lembap</th><th>Gas</th><th>Cahaya</th><th>Suara</th><th>M1</th><th>R1</th><th>R2</th><th>Mode</th><th>Skor</th></tr>
           </thead>
-          <tbody><tr><td colspan="13" class="muted">Memuat data readings…</td></tr></tbody>
+          <tbody><tr><td colspan="12" class="muted">Memuat data readings…</td></tr></tbody>
         </table>
       </div>
     </article>
@@ -573,6 +619,8 @@
           </div>
         </div>
         <div class="sheet-top-actions">
+          <button type="button" id="sheetDeleteSelBtn" class="btn danger-outline" disabled title="Hapus semua baris yang dicentang">🗑️ Hapus Terpilih (0)</button>
+          <button type="button" id="sheetDeleteMenuBtn" class="btn danger-outline" title="Hapus hasil filter, kosongkan isi tabel, atau hapus tabel permanen">🧹 Hapus Data / Tabel…</button>
           <button type="button" id="sheetReloadBtn" class="btn">↻ Muat Ulang</button>
           <a id="sheetCsvBtn" class="btn primary" href="/api/export.csv?hours=0" download>⬇ Ekspor CSV</a>
         </div>
@@ -598,11 +646,15 @@
         <label class="sheet-f-item">
           <span>Baris / Hal</span>
           <select id="sheetLimit">
-            <option value="100">100 baris</option>
-            <option value="250" selected>250 baris</option>
-            <option value="500">500 baris</option>
+            <option value="250">250 baris</option>
+            <option value="500" selected>500 baris</option>
             <option value="1000">1.000 baris</option>
-            <option value="2000">2.000 baris</option>
+            <option value="2500">2.500 baris</option>
+            <option value="5000">5.000 baris</option>
+            <option value="10000">10.000 baris</option>
+            <option value="25000">25.000 baris</option>
+            <option value="50000">50.000 baris</option>
+            <option value="0">Semua Baris (maks 50rb)</option>
           </select>
         </label>
         <button type="button" id="sheetResetBtn" class="btn sheet-reset-btn">Reset</button>
@@ -614,6 +666,8 @@
         <input type="text" id="sheetCellVal" class="sheet-fx-input" readonly placeholder="Klik sel di tabel untuk melihat atau mengedit isinya (Enter untuk simpan)…">
         <button type="button" id="sheetSaveCellBtn" class="btn primary sheet-copy-btn" disabled title="Simpan perubahan isi sel (Enter)">💾 Simpan Sel</button>
         <button type="button" id="sheetEditRowBtn" class="btn sheet-copy-btn" disabled title="Edit seluruh kolom pada baris aktif">✏️ Edit Baris</button>
+        <button type="button" id="sheetDeleteRowBtn" class="btn danger-outline sheet-copy-btn" disabled title="Hapus baris aktif">🗑️ Hapus Baris</button>
+        <button type="button" id="sheetDeleteColBtn" class="btn danger-outline sheet-copy-btn" disabled title="Kosongkan isi kolom atau hapus kolom aktif (DROP COLUMN)">🧱 Hapus Kolom</button>
         <button type="button" id="sheetCopyCellBtn" class="btn sheet-copy-btn">Salin Sel</button>
       </div>
 
@@ -693,11 +747,12 @@
         <button type="button" id="closeServerModalBtn" class="icon-btn" style="width:30px; height:30px;">✕</button>
       </div>
       <p class="muted" style="margin:0 0 14px; font-size:13px;">
-        Jika website ini dibuka lewat <b>Vercel</b>, masukkan URL publik backend Raspberry Pi dari Cloudflare Tunnel (<code>https://....trycloudflare.com</code>). Kosongkan atau klik <b>Origin Lokal</b> bila dibuka langsung dari Raspberry Pi.
+        Jika website ini dibuka lewat <b>Vercel</b>, backend Raspberry Pi bisa ditemukan otomatis dari environment variable <code>SMARTROOM_API_BASE</code>. Anda juga bisa mengisi URL publik Cloudflare Tunnel (<code>https://....trycloudflare.com</code>) secara manual di bawah. Kosongkan atau klik <b>Origin Lokal</b> bila dibuka langsung dari Raspberry Pi.
       </p>
       <div style="background:var(--surface-2); padding:14px; border-radius:12px; border:1px solid var(--line); margin-bottom:14px;">
         <div style="font-size:12px; color:var(--muted); font-weight:700; margin-bottom:6px;">URL BACKEND AKTIF</div>
-        <div id="serverCurrentUrl" style="font-family:monospace; font-size:12px; color:var(--text); margin-bottom:12px; word-break:break-all;">Origin lokal (relatif /api)</div>
+        <div id="serverCurrentUrl" style="font-family:monospace; font-size:12px; color:var(--text); margin-bottom:4px; word-break:break-all;">Origin lokal (relatif /api)</div>
+        <div id="serverSourceInfo" class="muted" style="font-size:11.5px; margin-bottom:12px;">Sumber: origin halaman</div>
         <label style="display:block; font-size:12px; color:var(--muted); font-weight:700; margin-bottom:6px;" for="serverUrlInput">URL BARU (HTTP / HTTPS)</label>
         <input type="url" id="serverUrlInput" placeholder="https://contoh-tunnel.trycloudflare.com" style="width:100%; font-family:monospace; padding:9px 11px; font-size:13px; border-radius:8px; border:1px solid var(--line); background:var(--surface); color:var(--text);">
         <div id="serverTestMsg" class="muted" style="margin-top:8px; font-size:12px; min-height:18px;"></div>
@@ -709,6 +764,132 @@
           <button type="button" id="saveServerBtn" class="btn primary">Uji & Simpan</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- MODAL LIHAT DATA KHUSUS (HISTORI / SNAPSHOT) -->
+  <div id="dbQueryModal" class="token-modal" hidden>
+    <div class="token-modal-box room-modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:start; margin-bottom:10px;">
+        <div>
+          <h3 style="margin:0; font-size:18px;">🔍 Lihat Data Khusus</h3>
+          <p class="muted" style="margin:4px 0 0; font-size:12.5px;">Pilih perangkat, rentang waktu, dan jenis data. Hasilnya berupa snapshot historis, bukan data live yang sedang terkirim.</p>
+        </div>
+        <button type="button" id="closeDbQueryBtn" class="icon-btn" style="width:30px; height:30px;">✕</button>
+      </div>
+
+      <form id="dbQueryForm" autocomplete="off">
+        <div class="room-form-grid">
+          <div class="room-field">
+            <label for="qTable">Jenis Data</label>
+            <select id="qTable">
+              <option value="readings">📄 readings — sensor & aktuator</option>
+              <option value="events">🔔 events — kejadian / log</option>
+            </select>
+          </div>
+          <div class="room-field">
+            <label for="qDevice">Perangkat</label>
+            <select id="qDevice"><option value="all">Semua Perangkat</option></select>
+          </div>
+          <div class="room-field full">
+            <label>Rentang Waktu</label>
+            <div class="q-preset-row" id="qPresets">
+              <button type="button" class="btn q-preset" data-hours="1">1 jam</button>
+              <button type="button" class="btn q-preset" data-hours="24">24 jam</button>
+              <button type="button" class="btn q-preset" data-hours="168">7 hari</button>
+              <button type="button" class="btn q-preset" data-hours="0">Semua waktu</button>
+            </div>
+          </div>
+          <div class="room-field">
+            <label for="qStart">Dari Tanggal &amp; Jam</label>
+            <input type="datetime-local" id="qStart">
+          </div>
+          <div class="room-field">
+            <label for="qEnd">Sampai Tanggal &amp; Jam</label>
+            <input type="datetime-local" id="qEnd">
+          </div>
+          <div class="room-field">
+            <label for="qSearch">Cari Teks (opsional)</label>
+            <input type="text" id="qSearch" placeholder="Contoh: manual, 28.5, gas, pesan…">
+          </div>
+          <div class="room-field">
+            <label for="qLimit">Maks. Baris</label>
+            <select id="qLimit">
+              <option value="100">100 baris</option>
+              <option value="250">250 baris</option>
+              <option value="500" selected>500 baris</option>
+              <option value="1000">1.000 baris</option>
+              <option value="2500">2.500 baris</option>
+              <option value="5000">5.000 baris</option>
+              <option value="10000">10.000 baris</option>
+              <option value="25000">25.000 baris</option>
+              <option value="50000">50.000 baris</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="room-sync-note">
+          <span>🧊</span>
+          <p>Setelah ditampilkan, auto-refresh Database otomatis dibekukan. Klik <b>Lanjutkan Live</b> untuk kembali ke data terbaru.</p>
+        </div>
+
+        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px;">
+          <button type="button" id="cancelDbQueryBtn" class="btn">Batal</button>
+          <button type="submit" id="runDbQueryBtn" class="btn primary">🔍 Tampilkan Data</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL EDIT RUANGAN / PERANGKAT -->
+  <div id="roomModal" class="token-modal" hidden>
+    <div class="token-modal-box room-modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:start; margin-bottom:10px;">
+        <div>
+          <h3 style="margin:0; font-size:18px;">✏️ Edit Ruangan / Perangkat</h3>
+          <p class="muted" style="margin:4px 0 0; font-size:12.5px;">Ubah nama ruangan, lokasi, dan status perangkat. Perubahan langsung tersinkron ke dashboard lokal maupun Vercel.</p>
+        </div>
+        <button type="button" id="closeRoomModalBtn" class="icon-btn" style="width:30px; height:30px;">✕</button>
+      </div>
+
+      <form id="roomForm" autocomplete="off">
+        <div class="room-device-badge">
+          <span>DEVICE ID</span>
+          <code id="roomDeviceId">smartroom-01</code>
+          <span id="roomDeviceStatus" class="chip off">–</span>
+        </div>
+
+        <div class="room-form-grid">
+          <div class="room-field full">
+            <label for="roomName">Nama Ruangan <span class="req">*</span></label>
+            <input type="text" id="roomName" maxlength="80" required placeholder="Contoh: Ruang Tamu / Kelas TI-3A">
+            <small class="muted">Nama ini tampil di selector header, kartu perangkat, dan seluruh halaman.</small>
+          </div>
+          <div class="room-field full">
+            <label for="roomLocation">Lokasi</label>
+            <input type="text" id="roomLocation" maxlength="120" placeholder="Contoh: Lantai 1 / Gedung B">
+          </div>
+          <div class="room-field full">
+            <label class="room-check" for="roomEnabled">
+              <input type="checkbox" id="roomEnabled">
+              <span>
+                <b>Perangkat aktif</b>
+                <small class="muted">Jika dimatikan, data dari perangkat ini akan ditolak sampai diaktifkan kembali.</small>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div class="room-sync-note">
+          <span>🔄</span>
+          <p>Disimpan ke PostgreSQL dan disiarkan lewat WebSocket. Dashboard yang sedang terbuka di Raspberry Pi maupun Vercel akan ikut berubah.</p>
+        </div>
+
+        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px;">
+          <button type="button" id="cancelRoomBtn" class="btn">Batal</button>
+          <button type="submit" id="saveRoomBtn" class="btn primary">💾 Simpan Ruangan</button>
+        </div>
+      </form>
     </div>
   </div>
 
@@ -724,9 +905,199 @@
       </div>
       <form id="sheetEditForm">
         <div id="sheetEditFields" class="sheet-edit-grid"></div>
-        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:14px;">
-          <button type="button" id="cancelSheetEditBtn" class="btn">Batal</button>
-          <button type="submit" id="saveSheetEditBtn" class="btn primary">💾 Simpan Perubahan</button>
+        <div style="display:flex; justify-content:space-between; gap:8px; margin-top:14px; flex-wrap:wrap;">
+          <button type="button" id="deleteRowFromModalBtn" class="btn danger-outline">🗑️ Hapus Baris Ini</button>
+          <div style="display:flex; gap:8px;">
+            <button type="button" id="cancelSheetEditBtn" class="btn">Batal</button>
+            <button type="submit" id="saveSheetEditBtn" class="btn primary">💾 Simpan Perubahan</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL HAPUS DATA / TABEL DATABASE (FLEKSIBEL) -->
+  <div id="dbDeleteModal" class="token-modal" hidden>
+    <div class="token-modal-box room-modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:start; margin-bottom:10px;">
+        <div>
+          <h3 id="dbDeleteTitle" style="margin:0; font-size:18px;">🗑️ Kelola &amp; Hapus Database</h3>
+          <p id="dbDeleteSub" class="muted" style="margin:4px 0 0; font-size:12.5px;">Pilih cakupan penghapusan data atau hapus tabel yang diinginkan.</p>
+        </div>
+        <button type="button" id="closeDbDeleteBtn" class="icon-btn" style="width:30px; height:30px;">✕</button>
+      </div>
+
+      <form id="dbDeleteForm" autocomplete="off">
+        <div class="room-device-badge">
+          <span>TABEL TARGET</span>
+          <code id="dbDeleteTableName">readings</code>
+          <span id="dbDeleteTableType" class="chip off">–</span>
+        </div>
+
+        <div id="dbDeleteModes" class="db-del-modes">
+          <label class="db-del-opt" data-mode-wrap="pks">
+            <input type="radio" name="dbDelMode" value="pks">
+            <div>
+              <b>Hapus baris yang dicentang (<span id="dbDelSelCount">0</span> baris)</b>
+              <small class="muted">Menghapus hanya baris yang Anda centang pada tabel.</small>
+            </div>
+          </label>
+          <label class="db-del-opt" data-mode-wrap="filtered">
+            <input type="radio" name="dbDelMode" value="filtered">
+            <div>
+              <b>Hapus seluruh baris sesuai filter aktif (<span id="dbDelFiltCount">0</span> baris)</b>
+              <small id="dbDelFiltHint" class="muted">Menghapus semua data yang cocok dengan filter perangkat/tanggal/pencarian.</small>
+            </div>
+          </label>
+          <label class="db-del-opt" data-mode-wrap="truncate">
+            <input type="radio" name="dbDelMode" value="truncate">
+            <div>
+              <b>Kosongkan seluruh isi tabel (<span id="dbDelTotalCount">0</span> baris)</b>
+              <small class="muted">Struktur tabel tetap ada, semua baris dihapus &amp; ID di-reset ke 1.</small>
+            </div>
+          </label>
+          <label class="db-del-opt db-del-opt-danger" data-mode-wrap="drop">
+            <input type="radio" name="dbDelMode" value="drop">
+            <div>
+              <b>Hapus tabel permanen (DROP TABLE)</b>
+              <small class="muted">Menghapus seluruh isi beserta struktur tabel dari PostgreSQL.</small>
+            </div>
+          </label>
+        </div>
+
+        <div id="dbDeleteWarnBox" class="db-del-warn" hidden>
+          <span>⚠️</span>
+          <p id="dbDeleteWarnText"></p>
+        </div>
+
+        <div id="dbDeleteConfirmWrap" class="room-field full" style="margin-top:10px;" hidden>
+          <label for="dbDeleteConfirmInput">Ketik nama tabel <code id="dbDeleteConfirmExpected"></code> untuk konfirmasi hapus tabel:</label>
+          <input type="text" id="dbDeleteConfirmInput" placeholder="Ketik nama tabel di sini…">
+        </div>
+
+        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px;">
+          <button type="button" id="cancelDbDeleteBtn" class="btn">Batal</button>
+          <button type="submit" id="confirmDbDeleteBtn" class="btn danger">🗑️ Hapus Sekarang</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL KELOLA & HAPUS KOLOM (MODE SHEET / SKEMA) -->
+  <div id="dbColDeleteModal" class="token-modal" hidden>
+    <div class="token-modal-box room-modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:start; margin-bottom:10px;">
+        <div>
+          <h3 style="margin:0; font-size:18px;">🧱 Kelola &amp; Hapus Kolom</h3>
+          <p id="dbColDeleteSub" class="muted" style="margin:4px 0 0; font-size:12.5px;">Kosongkan isi kolom (SET NULL) atau hapus kolom secara permanen dari tabel.</p>
+        </div>
+        <button type="button" id="closeDbColDeleteBtn" class="icon-btn" style="width:30px; height:30px;">✕</button>
+      </div>
+
+      <form id="dbColDeleteForm" autocomplete="off">
+        <div class="room-device-badge">
+          <span>KOLOM TARGET</span>
+          <code id="dbColDeleteTarget">readings.sound_db</code>
+          <span id="dbColDeleteLabel" class="chip off">–</span>
+        </div>
+
+        <div id="dbColDeleteModes" class="db-del-modes">
+          <label class="db-del-opt" data-col-wrap="clear_pks">
+            <input type="radio" name="dbColMode" value="clear_pks">
+            <div>
+              <b>Kosongkan kolom di baris dicentang (<span id="dbColSelCount">0</span> baris)</b>
+              <small class="muted">Mengubah nilai kolom pada baris terpilih menjadi NULL (kosong).</small>
+            </div>
+          </label>
+          <label class="db-del-opt" data-col-wrap="clear_filtered">
+            <input type="radio" name="dbColMode" value="clear_filtered">
+            <div>
+              <b>Kosongkan kolom sesuai filter aktif (<span id="dbColFiltCount">0</span> baris)</b>
+              <small id="dbColFiltHint" class="muted">Mengubah nilai kolom pada seluruh hasil filter menjadi NULL.</small>
+            </div>
+          </label>
+          <label class="db-del-opt" data-col-wrap="clear_all">
+            <input type="radio" name="dbColMode" value="clear_all">
+            <div>
+              <b>Kosongkan seluruh isi kolom di tabel (<span id="dbColTotalCount">0</span> baris)</b>
+              <small class="muted">Kolom tetap ada, seluruh nilai kolom pada tabel di-set NULL.</small>
+            </div>
+          </label>
+          <label class="db-del-opt db-del-opt-danger" data-col-wrap="drop">
+            <input type="radio" name="dbColMode" value="drop">
+            <div>
+              <b>Hapus kolom permanen (DROP COLUMN)</b>
+              <small class="muted">Menghapus kolom beserta seluruh datanya dari struktur tabel PostgreSQL.</small>
+            </div>
+          </label>
+        </div>
+
+        <div id="dbColDeleteWarnBox" class="db-del-warn" hidden>
+          <span>⚠️</span>
+          <p id="dbColDeleteWarnText"></p>
+        </div>
+
+        <div id="dbColDeleteConfirmWrap" class="room-field full" style="margin-top:10px;" hidden>
+          <label for="dbColDeleteConfirmInput">Ketik nama kolom DB <code id="dbColDeleteConfirmExpected"></code> untuk konfirmasi hapus kolom:</label>
+          <input type="text" id="dbColDeleteConfirmInput" placeholder="Ketik nama kolom DB di sini…">
+        </div>
+
+        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px;">
+          <button type="button" id="cancelDbColDeleteBtn" class="btn">Batal</button>
+          <button type="submit" id="confirmDbColDeleteBtn" class="btn danger">🧱 Terapkan</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL HAPUS SELURUH DATABASE -->
+  <div id="dbWipeModal" class="token-modal" hidden>
+    <div class="token-modal-box room-modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:start; margin-bottom:10px;">
+        <div>
+          <h3 style="margin:0; font-size:18px;">💥 Hapus Seluruh Database</h3>
+          <p class="muted" style="margin:4px 0 0; font-size:12.5px;">Pilih apakah ingin mengosongkan seluruh isi semua tabel atau menghapus seluruh tabel sekaligus.</p>
+        </div>
+        <button type="button" id="closeDbWipeBtn" class="icon-btn" style="width:30px; height:30px;">✕</button>
+      </div>
+
+      <form id="dbWipeForm" autocomplete="off">
+        <div class="room-device-badge">
+          <span>DATABASE</span>
+          <code id="dbWipeDbName">smartroom</code>
+          <span id="dbWipeSummary" class="chip warn">–</span>
+        </div>
+
+        <div id="dbWipeModes" class="db-del-modes">
+          <label class="db-del-opt">
+            <input type="radio" name="dbWipeMode" value="truncate_all" checked>
+            <div>
+              <b>🧹 Kosongkan semua isi tabel (TRUNCATE ALL)</b>
+              <small class="muted">Menghapus seluruh baris di semua tabel (readings, events, devices, settings, dan tabel kustom) &amp; mereset ID ke 1, struktur tabel tetap aman.</small>
+            </div>
+          </label>
+          <label class="db-del-opt db-del-opt-danger">
+            <input type="radio" name="dbWipeMode" value="drop_all">
+            <div>
+              <b>💥 Hapus seluruh tabel permanen (DROP ALL TABLES)</b>
+              <small class="muted">Menghapus semua tabel beserta struktur dan datanya dari schema public. Anda bisa membuatnya ulang lewat tombol "Buat Ulang Tabel Sistem".</small>
+            </div>
+          </label>
+        </div>
+
+        <div class="db-del-warn">
+          <span>⚠️</span>
+          <p>Tindakan ini menghapus data di seluruh database dan tidak dapat dibatalkan.</p>
+        </div>
+
+        <div class="room-field full" style="margin-top:10px;">
+          <label for="dbWipeConfirmInput">Ketik <code>HAPUS SEMUA</code> untuk konfirmasi:</label>
+          <input type="text" id="dbWipeConfirmInput" placeholder="HAPUS SEMUA">
+        </div>
+
+        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px;">
+          <button type="button" id="cancelDbWipeBtn" class="btn">Batal</button>
+          <button type="submit" id="confirmDbWipeBtn" class="btn danger" disabled>💥 Hapus Seluruh Database</button>
         </div>
       </form>
     </div>
@@ -735,6 +1106,7 @@
 
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="vendor/chart.umd.js"></script>
-<script src="app.js?v=3.3"></script>
+<script src="backend-config.js?v=1"></script>
+<script src="app.js?v=4.3"></script>
 </body>
 </html>

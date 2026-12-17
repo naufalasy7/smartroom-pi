@@ -8,8 +8,12 @@
   const DEF = { temp: 30, hum: 75, gas: 1800, ldr: 1500, snd: 1800, sp1: 180, sp2: 180 };
   const ZONE = { t: [23, 27], h: [40, 60] };
   const FACTORS = [['temp', 'Suhu'], ['hum', 'Kelembapan'], ['gas', 'Udara'], ['ldr', 'Cahaya'], ['snd', 'Suara']];
-  const st = { latest: null, online: false, ws: false, range: 60, cfgFilled: false, device: null, devices: [], apiBase: '' };
-  const dbs = { data: null, timer: null, interval: 3000, loading: false, device: null, deviceIds: '', lastFetch: 0 };
+  const st = { latest: null, online: false, ws: false, range: 60, cfgFilled: false, device: null, devices: [], apiBase: '', apiBaseSource: '', apiBaseLocked: false };
+  const dbs = {
+    data: null, timer: null, interval: 3000, loading: false, device: null,
+    deviceIds: '', lastFetch: 0, frozen: false, frozenAt: '', customOpen: false,
+    limit: 50,
+  };
   const API_STORAGE_KEY = 'smartroom_api_base';
   function normalizeApiBase(raw) {
     const s = String(raw || '').trim().replace(/\/+$/, '');
@@ -27,21 +31,52 @@
         if (['local', 'reset', 'clear', 'none', ''].includes(qp.trim().toLowerCase())) {
           localStorage.removeItem(API_STORAGE_KEY);
           st.apiBase = '';
+          st.apiBaseSource = '';
         } else {
           const norm = normalizeApiBase(qp);
           if (norm) {
             localStorage.setItem(API_STORAGE_KEY, norm);
             st.apiBase = norm;
+            st.apiBaseSource = 'query';
+            st.apiBaseLocked = true;
           }
         }
       }
       if (!st.apiBase) {
-        const saved = localStorage.getItem(API_STORAGE_KEY) || window.SMARTROOM_API_BASE || '';
-        st.apiBase = normalizeApiBase(saved);
+        const saved = localStorage.getItem(API_STORAGE_KEY);
+        if (saved) {
+          st.apiBase = normalizeApiBase(saved);
+          st.apiBaseSource = 'browser';
+        } else if (window.SMARTROOM_API_BASE && isExternalStaticHost()) {
+          st.apiBase = normalizeApiBase(window.SMARTROOM_API_BASE);
+          st.apiBaseSource = 'config-file';
+        }
       }
     } catch (e) {}
   })();
   const apiUrl = path => (st.apiBase ? st.apiBase + path : path);
+  async function readJsonResponse(resp) {
+    const raw = await resp.text();
+    let data = {};
+    if (raw) {
+      try {
+        data = JSON.parse(raw);
+      } catch (e) {
+        const hint = (isExternalStaticHost() && !st.apiBase)
+          ? ' Situs ini dibuka dari hosting statis (Vercel) tanpa URL backend Raspberry Pi. Klik tombol 🌐 Server Backend lalu isi URL Cloudflare Tunnel.'
+          : '';
+        throw new Error(`Respons server bukan JSON (HTTP ${resp.status}).${hint}`);
+      }
+    }
+    if (!resp.ok) {
+      const detail = data && data.detail;
+      const msg = Array.isArray(detail)
+        ? detail.map(x => x.msg || JSON.stringify(x)).join(', ')
+        : detail;
+      throw new Error(msg || `HTTP ${resp.status}`);
+    }
+    return data;
+  }
   const wsUrl = path => {
     if (st.apiBase) {
       const u = new URL(st.apiBase);
@@ -49,6 +84,37 @@
     }
     return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + path;
   };
+  function apiBaseSourceLabel() {
+    switch (st.apiBaseSource) {
+      case 'vercel-env': return 'Otomatis dari environment Vercel (SMARTROOM_API_BASE)';
+      case 'config-file': return 'Dari file frontend/backend-config.js';
+      case 'query': return 'Dari parameter URL ?api=';
+      case 'browser': return 'Tersimpan di browser (localStorage)';
+      case 'manual': return 'Diisi manual lewat modal ini';
+      default: return st.apiBase ? 'Tidak diketahui' : 'Origin halaman (relatif /api)';
+    }
+  }
+  /* Di Vercel: baca URL backend dari serverless /api/config (env var).
+     Nilai dari environment sengaja diprioritaskan agar semua browser dan
+     perangkat memakai backend Raspberry Pi yang sama (sinkron). */
+  async function autoDiscoverBackend() {
+    if (st.apiBaseLocked || !isExternalStaticHost()) return false;
+    try {
+      const res = await fetch('/api/config', { cache: 'no-store', headers: { Accept: 'application/json' } });
+      if (!res.ok) return false;
+      const cfg = await res.json();
+      const norm = normalizeApiBase(cfg && (cfg.backend || cfg.api_base));
+      if (!norm) return false;
+      const changed = norm !== st.apiBase;
+      st.apiBase = norm;
+      st.apiBaseSource = 'vercel-env';
+      try { localStorage.setItem(API_STORAGE_KEY, norm); } catch (e) {}
+      if (changed) toast('Backend Vercel otomatis terhubung ke ' + norm);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
   const numFmt = new Intl.NumberFormat('id-ID');
   const num = v => (v == null || isNaN(v)) ? '–' : numFmt.format(Number(v));
   const dbClock = ts => {
@@ -64,12 +130,25 @@
     return d.toLocaleTimeString('en-GB');
   };
   const cfgOf = d => ({ ...DEF, ...((d && d.cfg) || {}) });
+  // Level suara dB relatif dari ADC sensor suara. Backend sudah mengirim sound_db;
+  // fallback rumus yang sama dipakai jika payload lama belum punya field itu.
+  const soundDbOf = d => {
+    if (!d) return null;
+    const db = d.sound_db != null ? d.sound_db : d.snd_db;
+    if (db != null && !isNaN(db)) return Number(db);
+    if (d.sound_value != null && !isNaN(d.sound_value)) {
+      const adc = Math.max(1, Math.min(4095, Number(d.sound_value)));
+      return Math.round((20 * Math.log10(adc)) * 10) / 10;
+    }
+    return null;
+  };
   const deviceOf = id => st.devices.find(d => d.device_id === id);
   const deviceName = id => (deviceOf(id) || {}).name || id || 'perangkat';
   const pickDevice = (rows, preferred, fallback) => {
-    if (preferred && rows.some(d => d.device_id === preferred)) return preferred;
+    if (preferred && rows.some(d => d.device_id === preferred && d.online)) return preferred;
     const online = rows.find(d => d.online);
     if (online) return online.device_id;
+    if (preferred && rows.some(d => d.device_id === preferred)) return preferred;
     if (fallback && rows.some(d => d.device_id === fallback)) return fallback;
     return rows[0] ? rows[0].device_id : null;
   };
@@ -146,12 +225,13 @@
   charts.sensors = mkLine('chSensors', [
     { label: 'Suhu (°C)', color: '--c1' },
     { label: 'Kelembapan (%)', color: '--c2' },
-    { label: 'Gas (MQ-2)', color: '--c3', axis: 'y1' },
-    { label: 'Cahaya (LDR)', color: '--c4', axis: 'y1' },
-    { label: 'Suara (CZN-15E)', color: '--c5', axis: 'y1' },
+    { label: 'Gas (MQ-135) ADC', color: '--c3', axis: 'y1' },
+    { label: 'Cahaya', color: '--c4', axis: 'y1' },
+    { label: 'Suara (dB relatif)', color: '--c5', axis: 'y2' },
   ], {
     y: yAx('left', { min: 0, suggestedMax: 100 }),
     y1: yAx('right', { min: 0, suggestedMax: 4095 }),
+    y2: yAx('right', { min: 0, suggestedMax: 90, offset: true }),
   });
   charts.c = mkLine('chC', [{ label: 'Skor kenyamanan', color: '--c1' }], { y: yAx('left', { min: 0, max: 100 }) });
   charts.c.data.datasets[0].fill = true;
@@ -220,6 +300,11 @@
       updateExport();
       if (st.device && !st.latest) fetchLatest();
       if (!$('#v-pairing').hidden) renderDeviceGrid();
+      // Tabel Database mengikuti ruangan yang sedang dipilih, bukan mencampur
+      // semua perangkat. Muat ulang jika pilihan ruangan baru berubah.
+      const prevDbDevice = dbs.device;
+      if (!dbs.device && st.device) dbs.device = st.device;
+      if (!$('#v-database').hidden && !dbs.frozen && dbs.device !== prevDbDevice) loadDatabase(true);
     } catch (e) { /* server belum siap */ }
   }
 
@@ -230,11 +315,11 @@
       $('[data-v]', el).textContent = '–';
       const c = $('[data-chip]', el); c.textContent = '–'; c.className = 'chip off';
       const su = $('#tile-snd [data-u]');
-      if (su) su.hidden = false;
+      if (su) { su.hidden = false; su.textContent = 'dB'; }
       $('[data-bar]', el).style.width = '0%';
       el.classList.remove('is-warn');
     });
-    ['m1', 'm2', 'r1', 'r2'].forEach(id => setAct(id, false, '–'));
+    ['m1', 'r1', 'r2'].forEach(id => setAct(id, false, '–'));
     const dm = $('#dashMode');
     if (dm) { dm.textContent = 'Mode: –'; dm.className = 'chip off'; }
     $('#comfortVal').textContent = '–';
@@ -273,7 +358,7 @@
       const long = st.range > 1440;
       const lab = rows.map(r => timeOf(r.ts, long));
       const set = (c, ...cols) => { c.data.labels = lab; cols.forEach((k, i) => (c.data.datasets[i].data = rows.map(r => r[k]))); c.update('none'); };
-      set(charts.sensors, 't', 'h', 'gas', 'ldr', 'snd'); set(charts.c, 'comfort');
+      set(charts.sensors, 't', 'h', 'gas', 'ldr', 'snd_db'); set(charts.c, 'comfort');
       charts.map.data.datasets[0].data = rows.filter(r => r.t != null && r.h != null).slice(-300).map(r => ({ x: r.t, y: r.h }));
       charts.map.update('none');
     } catch (e) { /* server belum siap */ }
@@ -295,13 +380,23 @@
       if (c.data.labels.length > max) { c.data.labels.shift(); c.data.datasets.forEach(s => s.data.shift()); }
       c.update('none');
     };
-    add(charts.sensors, d.temperature, d.humidity, d.gas, d.light, d.sound_value ?? (d.sound ? 2500 : 0)); add(charts.c, d.comfort);
+    add(charts.sensors, d.temperature, d.humidity, d.gas, d.light, soundDbOf(d)); add(charts.c, d.comfort);
   }
 
   /* ------------------------------------------------------------ render */
   function setTile(id, val, chip, warn, pct, unit) {
     const el = $('#tile-' + id);
     $('[data-v]', el).textContent = val;
+    const uEl = $('[data-u]', el);
+    if (uEl && unit !== undefined) {
+      if (unit) {
+        uEl.textContent = unit;
+        uEl.hidden = false;
+      } else {
+        uEl.textContent = '';
+        uEl.hidden = true;
+      }
+    }
     const c = $('[data-chip]', el); c.textContent = chip; c.className = 'chip' + (warn === null ? ' off' : warn ? ' warn' : '');
     $('[data-bar]', el).style.width = Math.max(0, Math.min(100, pct || 0)) + '%';
     el.classList.toggle('is-warn', warn === true);
@@ -317,20 +412,19 @@
     setTile('hum', f(d.humidity, 0), hasT ? (d.humidity > c.hum ? 'Di atas ambang' : 'Normal') : 'Sensor error', hasT ? d.humidity > c.hum : null, d.humidity);
     setTile('gas', d.gas ?? '–', d.gas > c.gas ? 'Tinggi' : 'Aman', d.gas > c.gas, (d.gas / 4095) * 100);
     setTile('ldr', d.light ?? '–', d.light < c.ldr ? 'Gelap' : 'Terang', false, (d.light / 4095) * 100);
-    const hasSndVal = d.sound_value != null;
-    const sndUnit = $('#tile-snd [data-u]');
-    if (sndUnit) sndUnit.hidden = !hasSndVal;
+    const sndDb = soundDbOf(d);
+    const sndAdc = d.sound_value != null ? d.sound_value : null;
     setTile(
       'snd',
-      hasSndVal ? d.sound_value : (d.sound ? 'Terdeteksi' : 'Normal'),
-      d.sound ? 'Ada suara (Ya)' : 'Hening (Tidak)',
+      sndDb != null ? sndDb.toFixed(1) : (d.sound ? 'Terdeteksi' : 'Hening'),
+      sndAdc != null ? `${sndAdc} ADC · ${d.sound ? 'Ada suara' : 'Hening'}` : (d.sound ? 'Ada suara' : 'Hening'),
       d.sound,
-      hasSndVal ? (d.sound_value / 4095) * 100 : (d.sound ? 100 : 0)
+      sndDb != null ? (sndDb / 120) * 100 : (d.sound ? 100 : 0),
+      sndDb != null ? 'dB' : null
     );
 
     const pct = v => Math.round((v / 255) * 100);
     setAct('m1', d.motor1 > 0, d.motor1 > 0 ? `Hidup · ${pct(d.motor1)}%` : 'Mati');
-    setAct('m2', d.motor2 > 0, d.motor2 > 0 ? `Hidup · ${pct(d.motor2)}%` : 'Mati');
     setAct('r1', d.relay1, d.relay1 ? 'Menyala' : 'Mati');
     setAct('r2', d.relay2, d.relay2 ? 'Menyala' : 'Mati');
 
@@ -496,15 +590,17 @@
       ]);
       const yn = v => (v ? '<td class="on">ON</td>' : '<td>–</td>');
       const sndCell = r => {
-        if (r.sound_value != null) {
-          return `<td class="${r.sound ? 'on' : ''}">${r.sound_value} <span class="chip ${r.sound ? 'warn' : 'off'}">${r.sound ? 'Ya' : 'Tidak'}</span></td>`;
+        const db = soundDbOf(r);
+        if (db != null) {
+          const adc = r.sound_value != null ? `<div class="muted" style="font-size:10px;">${r.sound_value} ADC</div>` : '';
+          return `<td class="${r.sound ? 'on' : ''}"><b>${db.toFixed(1)} dB</b> <span class="chip ${r.sound ? 'warn' : 'off'}">${r.sound ? 'Ya' : 'Tidak'}</span>${adc}</td>`;
         }
         return r.sound ? '<td class="on">Ya</td>' : '<td>Tidak</td>';
       };
       $('#tbl tbody').innerHTML = rows.map(r =>
         `<tr><td>${timeOf(r.ts)}</td><td><span class="chip ${r.mode === 'manual' ? 'warn' : 'off'}">${r.mode === 'manual' ? 'MAN' : 'AUTO'}</span></td>` +
         `<td>${f(r.temperature)}</td><td>${f(r.humidity, 0)}</td><td>${r.gas ?? '–'}</td><td>${r.light ?? '–'}</td>${sndCell(r)}` +
-        `<td>${r.motor1 || '–'}</td><td>${r.motor2 || '–'}</td>${yn(r.relay1)}${yn(r.relay2)}<td>${r.comfort ?? '–'}</td></tr>`).join('');
+        `<td>${r.motor1 || '–'}</td>${yn(r.relay1)}${yn(r.relay2)}<td>${r.comfort ?? '–'}</td></tr>`).join('');
     } catch (e) { /* abaikan */ }
   }
   async function loadEvents() {
@@ -701,21 +797,36 @@
 
   function fillDbDeviceSelect(devices) {
     const sel = $('#dbDevSel');
-    if (!sel) return;
+    const rsel = $('#dbReadingsDev');
     const ids = devices.map(d => `${d.device_id}:${d.name || ''}`).join('|');
     if (ids !== dbs.deviceIds) {
-      sel.innerHTML = devices.length
+      const opts = devices.length
         ? devices.map(d => `<option value="${esc(d.device_id)}">${esc(d.name || d.device_id)} (${esc(d.device_id)})</option>`).join('')
         : '<option value="">Belum ada perangkat</option>';
+      if (sel) sel.innerHTML = opts;
+      if (rsel) rsel.innerHTML = opts;
       dbs.deviceIds = ids;
     }
     const preferred = dbs.device || st.device;
     const chosen = devices.some(d => d.device_id === preferred)
       ? preferred
       : (devices[0] ? devices[0].device_id : '');
-    if ([...sel.options].some(o => o.value === chosen)) sel.value = chosen;
+    const previous = dbs.device;
+    [sel, rsel].forEach(s => {
+      if (s && [...s.options].some(o => o.value === chosen)) s.value = chosen;
+    });
     dbs.device = chosen;
+    const roomEl = $('#dbReadingsRoom');
+    if (roomEl) {
+      const d = devices.find(x => x.device_id === chosen);
+      roomEl.textContent = d ? (d.name || d.device_id) : '–';
+    }
     renderDbSnippet();
+    // Jika pilihan ruangan baru ditentukan dari daftar perangkat, ambil ulang
+    // tabel readings agar tidak sempat menampilkan campuran semua perangkat.
+    if (chosen && chosen !== previous && !dbs.frozen) {
+      setTimeout(() => loadDatabase(true), 80);
+    }
   }
 
   function renderDbSnippet() {
@@ -743,7 +854,7 @@
 //   Cmd  (server -> ESP) : ${prefix}/${id}/cmd
 
 // Field payload data yang dibaca backend:
-// device_id, key/token, t, h, gas, ldr, snd, snd_val, m1, m2, r1, r2,
+// device_id, key/token, t, h, gas, ldr, snd, snd_val, snd_db, m1, m2, r1, r2,
 // mode, cfg, up, rssi`;
   }
 
@@ -754,26 +865,43 @@
     const tables = data.tables || [];
     const devices = data.devices || [];
 
+    const missingCore = data.missing_core_tables || [];
+    const missBar = $('#dbMissingCoreBar');
+    if (missBar) {
+      missBar.hidden = !missingCore.length;
+      if (missingCore.length && $('#dbMissingCoreList')) {
+        $('#dbMissingCoreList').textContent = `Tabel belum ada: ${missingCore.join(', ')}. Klik tombol di samping untuk membuatnya ulang.`;
+      }
+    }
+
+    const retDays = data.retention_days != null ? Number(data.retention_days) : 30;
+    const retNote = retDays > 0 ? `retensi ${retDays} hari` : 'simpan tanpa batas';
     $('#dbStats').innerHTML = [
       dbStat('Database', esc(db.name || '–'),
         `PostgreSQL ${esc(String(db.version || '').split(' ')[0] || '–')} · port ${esc(db.port || '–')}`),
       dbStat('Ukuran DB', esc(db.size || '–'), `Zona waktu ${esc(db.timezone || '–')}`),
       dbStat('Total Baris', num(c.rows_total), `${num(c.tables)} tabel publik`),
-      dbStat('Readings', num(c.readings), 'tabel readings'),
+      dbStat('Readings', num(c.readings), `tabel readings · ${retNote}`),
       dbStat('Perangkat', `${num(c.devices_online)} / ${num(c.devices)}`, 'online / total'),
       dbStat('Events', num(c.events), 'tabel events'),
     ].join('');
 
     $('#dbTableCount').textContent = `${tables.length} tabel · ${num(c.rows_total)} baris`;
-    const sheetSupported = new Set(['readings', 'events', 'devices', 'device_settings']);
     $('#dbTables tbody').innerHTML = tables.length
-      ? tables.map(t => `<tr${sheetSupported.has(t.name) ? ` data-sheet-table="${esc(t.name)}" style="cursor:pointer" title="Klik untuk buka ${esc(t.name)} di Mode Sheet"` : ''}>
-          <td><b>${esc(t.name)}</b></td>
+      ? tables.map(t => `<tr data-sheet-table="${esc(t.name)}" style="cursor:pointer" title="Klik untuk buka ${esc(t.name)} di Mode Sheet">
+          <td><b>${esc(t.name)}</b><span class="db-table-badge${t.is_core ? '' : ' custom'}">${t.is_core ? 'inti' : 'kustom'}</span></td>
           <td>${num(t.rows)}</td>
           <td>${esc(t.size)}</td>
           <td>${num((t.columns || []).length)}</td>
+          <td>
+            <div class="db-table-actions">
+              <button type="button" class="btn db-mini-btn" data-db-action="open" data-table="${esc(t.name)}" title="Buka di Mode Sheet">📊 Buka</button>
+              <button type="button" class="btn db-mini-btn danger-outline" data-db-action="truncate" data-table="${esc(t.name)}" data-rows="${Number(t.rows || 0)}" data-core="${t.is_core ? '1' : '0'}" title="Kosongkan isi tabel">🧹</button>
+              <button type="button" class="btn db-mini-btn danger-outline" data-db-action="drop" data-table="${esc(t.name)}" data-rows="${Number(t.rows || 0)}" data-core="${t.is_core ? '1' : '0'}" title="Hapus tabel permanen (DROP TABLE)">🗑️</button>
+            </div>
+          </td>
         </tr>`).join('')
-      : '<tr><td colspan="4" class="muted">Belum ada tabel publik.</td></tr>';
+      : '<tr><td colspan="5" class="muted">Belum ada tabel publik.</td></tr>';
 
     const topicRows = [
       ['Zenoh Locator', topics.locator_local],
@@ -795,22 +923,27 @@
 
     const rows = data.readings || [];
     $('#dbReadings tbody').innerHTML = rows.length
-      ? rows.map(r => `<tr>
+      ? rows.map(r => {
+          const sndDb = soundDbOf(r);
+          const sndCell = sndDb != null
+            ? `<b>${sndDb.toFixed(1)} dB</b><div class="muted" style="font-size:10px;">${r.sound_value != null ? r.sound_value + ' ADC · ' : ''}${r.sound ? 'Ya' : 'Tidak'}</div>`
+            : (r.sound ? 'Ya' : 'Tidak');
+          return `<tr>
           <td>${dbClock(r.ts)}</td>
           <td><b>${esc(r.device_id)}</b><div class="muted" style="font-size:10px;">${esc(r.device_name || '')}</div></td>
           <td>${f(r.temperature)}</td>
           <td>${f(r.humidity, 0)}</td>
           <td>${r.gas ?? '–'}</td>
           <td>${r.light ?? '–'}</td>
-          <td>${r.sound_value != null ? `${r.sound_value} ` : ''}${r.sound ? '<span class="chip warn">Ya</span>' : '<span class="chip off">Tidak</span>'}</td>
+          <td class="${r.sound ? 'on' : ''}">${sndCell}</td>
           <td>${r.motor1 || '–'}</td>
-          <td>${r.motor2 || '–'}</td>
           <td>${r.relay1 ? '<b style="color:var(--ok)">ON</b>' : 'OFF'}</td>
           <td>${r.relay2 ? '<b style="color:var(--ok)">ON</b>' : 'OFF'}</td>
           <td><span class="chip ${r.mode === 'manual' ? 'warn' : 'off'}">${r.mode === 'manual' ? 'MAN' : 'AUTO'}</span></td>
           <td>${r.comfort ?? '–'}</td>
-        </tr>`).join('')
-      : '<tr><td colspan="13" class="muted">Belum ada data readings tersimpan.</td></tr>';
+        </tr>`;
+        }).join('')
+      : '<tr><td colspan="12" class="muted">Belum ada data readings untuk ruangan ini.</td></tr>';
 
     fillDbDeviceSelect(devices);
     $('#dbDevices tbody').innerHTML = devices.length
@@ -868,11 +1001,13 @@
   }
 
   async function loadDatabase(force) {
-    if (dbs.loading || sheet.open) return;
+    if (dbs.loading || sheet.open || dbs.frozen) return;
     if (!force && $('#v-database').hidden) return;
     dbs.loading = true;
     try {
-      const r = await fetch(apiUrl('/api/db/overview?limit=15'), { cache: 'no-store' });
+      const p = new URLSearchParams({ limit: String(dbs.limit || 50) });
+      if (dbs.device) p.set('device_id', dbs.device);
+      const r = await fetch(apiUrl('/api/db/overview?' + p.toString()), { cache: 'no-store' });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const data = await r.json();
       dbs.data = data;
@@ -890,7 +1025,7 @@
 
   let dbRefreshT;
   function scheduleDbRefresh() {
-    if ($('#v-database').hidden || sheet.open) return;
+    if (dbs.frozen || $('#v-database').hidden || sheet.open) return;
     clearTimeout(dbRefreshT);
     dbRefreshT = setTimeout(() => loadDatabase(), 900);
   }
@@ -900,8 +1035,209 @@
     dbs.timer = null;
     if (dbs.interval > 0) {
       dbs.timer = setInterval(() => {
-        if (!$('#v-database').hidden && !sheet.open) loadDatabase();
+        if (!dbs.frozen && !$('#v-database').hidden && !sheet.open) loadDatabase();
       }, dbs.interval);
+    }
+  }
+
+  /* ---- filter ruangan untuk tabel live + freeze snapshot ---- */
+  function dbDeviceName(id) {
+    const devs = (dbs.data && dbs.data.devices) || st.devices || [];
+    const d = devs.find(x => x.device_id === id);
+    return d ? (d.name || d.device_id) : (id || 'ruangan');
+  }
+
+  function selectDbDevice(value) {
+    dbs.device = value || null;
+    ['#dbDevSel', '#dbReadingsDev'].forEach(sel => {
+      const el = $(sel);
+      if (el && [...el.options].some(o => o.value === value)) el.value = value;
+    });
+    const roomEl = $('#dbReadingsRoom');
+    if (roomEl) roomEl.textContent = dbDeviceName(dbs.device);
+    renderDbSnippet();
+    if (!dbs.frozen) loadDatabase(true);
+  }
+
+  function setDbFrozen(frozen, note) {
+    dbs.frozen = !!frozen;
+    if (frozen) {
+      dbs.frozenAt = dbClock(Date.now() / 1000);
+      if (dbs.timer) clearInterval(dbs.timer);
+      dbs.timer = null;
+      clearTimeout(dbRefreshT);
+    } else {
+      dbs.frozenAt = '';
+    }
+    const bar = $('#dbFrozenBar');
+    if (bar) bar.hidden = !frozen;
+    if (frozen && $('#dbFrozenAt')) {
+      $('#dbFrozenAt').textContent = note
+        || `Auto refresh dihentikan ${dbs.frozenAt}. Data yang tampil adalah snapshot, bukan data live.`;
+    }
+    const btn = $('#dbFreezeBtn');
+    if (btn) btn.textContent = frozen ? '▶ Lanjutkan Live' : '⏸ Bekukan Live';
+    const pill = $('#dbLivePill');
+    if (pill) {
+      if (frozen) {
+        pill.className = 'pill wait';
+        const t = $('span', pill);
+        if (t) t.textContent = `Snapshot · ${dbs.frozenAt}`;
+      } else {
+        setDbLive(true);
+      }
+    }
+    if (!frozen) setupDbAutoRefresh();
+  }
+
+  function hideDbCustom() {
+    const card = $('#dbCustomCard');
+    if (card) card.hidden = true;
+  }
+
+  function resumeDbLive(silent) {
+    const wasFrozen = dbs.frozen;
+    setDbFrozen(false);
+    hideDbCustom();
+    loadDatabase(true);
+    if (wasFrozen && !silent) toast('Live database dilanjutkan');
+  }
+
+  /* ---- lihat data khusus (snapshot historis, bukan data live) ---- */
+  const localInputValue = d => {
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+
+  function fillDbQueryDeviceSelect() {
+    const sel = $('#qDevice');
+    if (!sel) return;
+    const devs = (dbs.data && dbs.data.devices) || st.devices || [];
+    const curr = dbs.device || 'all';
+    sel.innerHTML = '<option value="all">Semua Perangkat</option>' + devs.map(d =>
+      `<option value="${esc(d.device_id)}">${esc(d.name || d.device_id)} (${esc(d.device_id)})</option>`).join('');
+    sel.value = [...sel.options].some(o => o.value === curr) ? curr : 'all';
+  }
+
+  function applyDbQueryPreset(hours) {
+    const end = new Date();
+    const start = hours > 0 ? new Date(end.getTime() - hours * 3600 * 1000) : null;
+    if ($('#qStart')) $('#qStart').value = start ? localInputValue(start) : '';
+    if ($('#qEnd')) $('#qEnd').value = localInputValue(end);
+    $$('#qPresets .q-preset').forEach(b => b.classList.toggle('on', +b.dataset.hours === hours));
+  }
+
+  function fillDbQueryTableSelect() {
+    const sel = $('#qTable');
+    if (!sel) return;
+    const tables = (dbs.data && dbs.data.tables) || [];
+    if (!tables.length) return;
+    const prev = sel.value || 'readings';
+    const descMap = {
+      readings: '📄 readings — sensor & aktuator',
+      events: '🔔 events — kejadian / log',
+      devices: '🛰️ devices — daftar perangkat',
+      device_settings: '⚙️ device_settings — konfigurasi per alat',
+      settings: '🧩 settings — pengaturan legacy',
+    };
+    sel.innerHTML = tables.map(t =>
+      `<option value="${esc(t.name)}">${esc(descMap[t.name] || `📋 ${t.name}`)} (${num(t.rows)})</option>`
+    ).join('');
+    sel.value = [...sel.options].some(o => o.value === prev) ? prev : tables[0].name;
+  }
+
+  function openDbQuery() {
+    fillDbQueryTableSelect();
+    fillDbQueryDeviceSelect();
+    if ($('#qSearch')) $('#qSearch').value = '';
+    if ($('#qLimit')) $('#qLimit').value = '500';
+    applyDbQueryPreset(24);
+    const modal = $('#dbQueryModal');
+    if (modal) modal.hidden = false;
+  }
+
+  function closeDbQuery() {
+    const modal = $('#dbQueryModal');
+    if (modal) modal.hidden = true;
+  }
+
+  function dbQueryParams() {
+    const table = $('#qTable') ? $('#qTable').value : 'readings';
+    const p = new URLSearchParams({
+      table,
+      limit: ($('#qLimit') && $('#qLimit').value) || '250',
+      offset: '0',
+    });
+    const dev = $('#qDevice') ? $('#qDevice').value : 'all';
+    if (dev && dev !== 'all') p.set('device_id', dev);
+    const start = $('#qStart') ? $('#qStart').value : '';
+    const end = $('#qEnd') ? $('#qEnd').value : '';
+    if (start) p.set('start_date', start);
+    if (end) p.set('end_date', end);
+    const q = $('#qSearch') ? $('#qSearch').value.trim() : '';
+    if (q) p.set('q', q);
+    return p;
+  }
+
+  function renderDbCustom(data, params) {
+    const tableEl = $('#dbCustomTable');
+    if (!tableEl) return;
+    const cols = data.columns || [];
+    const rows = data.rows || [];
+    tableEl.querySelector('thead').innerHTML = cols.length
+      ? `<tr>${cols.map(c => `<th>${esc(c.label)}</th>`).join('')}</tr>`
+      : '';
+    tableEl.querySelector('tbody').innerHTML = rows.length
+      ? rows.map(row => `<tr>${cols.map(c => {
+          const raw = row[c.key];
+          const disp = raw === null || raw === undefined || raw === '' ? '–' : String(raw);
+          const isNum = c.type === 'int' || c.type === 'num';
+          return `<td class="${isNum ? 'num' : ''}" title="${esc(disp)}">${esc(disp)}</td>`;
+        }).join('')}</tr>`).join('')
+      : `<tr><td colspan="${Math.max(1, cols.length)}" class="muted">Tidak ada data yang cocok dengan filter.</td></tr>`;
+
+    const tableName = params.get('table') || 'readings';
+    const dev = params.get('device_id');
+    const meta = [tableName];
+    meta.push(dev ? dbDeviceName(dev) : 'semua perangkat');
+    if (params.get('start_date') || params.get('end_date')) meta.push('rentang waktu khusus');
+    if (params.get('q')) meta.push(`cari "${params.get('q')}"`);
+    if ($('#dbCustomMeta')) {
+      const match = data.filtered_total != null ? `${num(data.filtered_total)} baris cocok · ` : '';
+      $('#dbCustomMeta').textContent = `${match}${rows.length} baris ditampilkan · ${meta.join(' · ')}`;
+    }
+
+    const csv = new URLSearchParams();
+    ['table', 'device_id', 'start_date', 'end_date', 'q', 'sort_by', 'sort_dir'].forEach(k => {
+      if (params.get(k)) csv.set(k, params.get(k));
+    });
+    if ($('#dbCustomCsvBtn')) $('#dbCustomCsvBtn').href = apiUrl('/api/db/sheet.csv?' + csv.toString());
+
+    const card = $('#dbCustomCard');
+    if (card) {
+      card.hidden = false;
+      if (card.scrollIntoView) card.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    }
+  }
+
+  async function runDbQuery(e) {
+    if (e) e.preventDefault();
+    const btn = $('#runDbQueryBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ Memuat…'; }
+    try {
+      const params = dbQueryParams();
+      const res = await fetch(apiUrl('/api/db/sheet?' + params.toString()), { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      closeDbQuery();
+      // Bekukan live SEBELUM menampilkan hasil agar data baru tidak menimpa snapshot.
+      setDbFrozen(true, `Snapshot diambil ${dbClock(Date.now() / 1000)}. Auto refresh dihentikan agar hasil filter tidak tertimpa data live.`);
+      renderDbCustom(data, params);
+      toast(`Data khusus dimuat: ${data.rows ? data.rows.length : 0} baris`);
+    } catch (err) {
+      toast('Gagal memuat data khusus: ' + err.message, true);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '🔍 Tampilkan Data'; }
     }
   }
 
@@ -914,14 +1250,67 @@
     });
   }
   if ($('#dbRefreshBtn')) {
-    $('#dbRefreshBtn').addEventListener('click', () => loadDatabase(true));
-  }
-  if ($('#dbDevSel')) {
-    $('#dbDevSel').addEventListener('change', e => {
-      dbs.device = e.target.value;
-      renderDbSnippet();
+    $('#dbRefreshBtn').addEventListener('click', () => {
+      if (dbs.frozen) {
+        toast('Live sedang dibekukan. Klik "Lanjutkan Live" dulu.', true);
+        return;
+      }
+      loadDatabase(true);
     });
   }
+  if ($('#dbDevSel')) $('#dbDevSel').addEventListener('change', e => selectDbDevice(e.target.value));
+  if ($('#dbReadingsDev')) $('#dbReadingsDev').addEventListener('change', e => selectDbDevice(e.target.value));
+  if ($('#dbOverviewLimit')) {
+    $('#dbOverviewLimit').addEventListener('change', e => {
+      dbs.limit = Math.max(1, parseInt(e.target.value, 10) || 50);
+      if (!dbs.frozen) loadDatabase(true);
+    });
+  }
+  if ($('#dbRestoreCoreBtn')) {
+    $('#dbRestoreCoreBtn').addEventListener('click', async () => {
+      const btn = $('#dbRestoreCoreBtn');
+      btn.disabled = true;
+      btn.textContent = '⏳ Membuat ulang…';
+      try {
+        const res = await fetch(apiUrl('/api/db/tables/restore-core'), { method: 'POST' });
+        await readJsonResponse(res);
+        toast('Tabel inti sistem berhasil dibuat ulang!');
+        await loadDevices();
+        await loadDatabase(true);
+      } catch (err) {
+        toast('Gagal membuat ulang tabel: ' + err.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '🔧 Buat Ulang Tabel Sistem';
+      }
+    });
+  }
+  if ($('#dbFreezeBtn')) {
+    $('#dbFreezeBtn').addEventListener('click', () => {
+      if (dbs.frozen) resumeDbLive();
+      else {
+        setDbFrozen(true, `Auto refresh dibekukan manual pada ${dbClock(Date.now() / 1000)}.`);
+        toast('Live database dibekukan. Data tidak akan tertimpa.');
+      }
+    });
+  }
+  if ($('#dbResumeBtn')) $('#dbResumeBtn').addEventListener('click', () => resumeDbLive());
+  if ($('#dbCustomBtn')) $('#dbCustomBtn').addEventListener('click', openDbQuery);
+  if ($('#dbCustomCloseBtn')) $('#dbCustomCloseBtn').addEventListener('click', () => resumeDbLive());
+  if ($('#closeDbQueryBtn')) $('#closeDbQueryBtn').addEventListener('click', closeDbQuery);
+  if ($('#cancelDbQueryBtn')) $('#cancelDbQueryBtn').addEventListener('click', closeDbQuery);
+  if ($('#dbQueryModal')) {
+    $('#dbQueryModal').addEventListener('click', e => {
+      if (e.target === $('#dbQueryModal')) closeDbQuery();
+    });
+  }
+  if ($('#qPresets')) {
+    $('#qPresets').addEventListener('click', e => {
+      const b = e.target.closest('.q-preset');
+      if (b) applyDbQueryPreset(+b.dataset.hours);
+    });
+  }
+  if ($('#dbQueryForm')) $('#dbQueryForm').addEventListener('submit', runDbQuery);
   if ($('#dbCopyBtn')) {
     $('#dbCopyBtn').addEventListener('click', () => {
       const snip = $('#dbSnippet') ? $('#dbSnippet').textContent : '';
@@ -935,24 +1324,31 @@
   const sheet = {
     open: false,
     table: 'readings',
+    isCore: true,
+    hasDeviceCol: true,
+    hasDateCol: true,
     device: 'all',
     start: '',
     end: '',
     q: '',
     sortBy: '',
     sortDir: 'desc',
-    limit: 250,
+    limit: 500,
     offset: 0,
     total: 0,
     filteredTotal: 0,
     columns: [],
     pkFields: [],
+    tables: [],
     rows: [],
+    selected: new Set(),
+    lastCheckedIdx: -1,
     activeRow: -1,
     activeCol: -1,
     editingRowIdx: -1,
     loading: false,
     searchTimer: null,
+    renderToken: 0,
   };
 
   function colLetter(idx) {
@@ -1004,13 +1400,47 @@
   }
 
   function syncSheetDateInputs() {
-    const hasDates = sheet.table === 'readings' || sheet.table === 'events';
+    const hasDates = !!sheet.hasDateCol;
     ['#sheetStart', '#sheetEnd'].forEach(sel => {
       const el = $(sel);
       if (!el) return;
       el.disabled = !hasDates;
-      el.title = hasDates ? '' : 'Filter tanggal berlaku untuk tabel readings dan events';
+      el.title = hasDates ? '' : 'Tabel ini tidak memiliki kolom tanggal/waktu';
     });
+    const devEl = $('#sheetDev');
+    if (devEl) {
+      devEl.disabled = !sheet.hasDeviceCol;
+      devEl.title = sheet.hasDeviceCol ? '' : 'Tabel ini tidak memiliki kolom device_id';
+    }
+  }
+
+  function updateSheetSelectionUi() {
+    const cnt = sheet.selected.size;
+    const delSelBtn = $('#sheetDeleteSelBtn');
+    if (delSelBtn) {
+      delSelBtn.disabled = cnt === 0;
+      delSelBtn.textContent = `🗑️ Hapus Terpilih (${num(cnt)})`;
+    }
+    const allChk = $('#sheetSelectAll');
+    if (allChk) {
+      const totalVisible = sheet.rows.length;
+      allChk.disabled = totalVisible === 0;
+      allChk.checked = totalVisible > 0 && cnt === totalVisible;
+      allChk.indeterminate = cnt > 0 && cnt < totalVisible;
+    }
+  }
+
+  function setRowChecked(rIdx, checked) {
+    if (checked) sheet.selected.add(rIdx);
+    else sheet.selected.delete(rIdx);
+    const tbl = $('#sheetTable');
+    if (!tbl) return;
+    const tr = tbl.querySelector(`tbody tr[data-r="${rIdx}"]`);
+    if (tr) {
+      tr.classList.toggle('row-selected', checked);
+      const chk = tr.querySelector('.sheet-row-chk');
+      if (chk) chk.checked = checked;
+    }
   }
 
   function selectSheetCell(rIdx, cIdx, scrollIntoView) {
@@ -1029,6 +1459,7 @@
       }
       if ($('#sheetSaveCellBtn')) $('#sheetSaveCellBtn').disabled = true;
       if ($('#sheetEditRowBtn')) $('#sheetEditRowBtn').disabled = true;
+      if ($('#sheetDeleteRowBtn')) $('#sheetDeleteRowBtn').disabled = true;
       return;
     }
 
@@ -1046,6 +1477,7 @@
     }
     if ($('#sheetSaveCellBtn')) $('#sheetSaveCellBtn').disabled = !col.editable;
     if ($('#sheetEditRowBtn')) $('#sheetEditRowBtn').disabled = false;
+    if ($('#sheetDeleteRowBtn')) $('#sheetDeleteRowBtn').disabled = false;
 
     const td = tbl.querySelector(`tbody tr[data-r="${rIdx}"] td[data-c="${cIdx}"]`);
     if (td) {
@@ -1075,9 +1507,33 @@
     }
   }
 
+  const SHEET_TAB_ICONS = {
+    readings: '📄',
+    events: '🔔',
+    devices: '🛰️',
+    device_settings: '⚙️',
+    settings: '🧩',
+  };
+
+  function buildSheetRowHtml(row, rIdx) {
+    const rn = sheet.offset + rIdx + 1;
+    const isSel = sheet.selected.has(rIdx);
+    const cells = sheet.columns.map((c, cIdx) => {
+      const isNum = c.type === 'int' || c.type === 'num';
+      const raw = row[c.key];
+      const disp = raw === null || raw === undefined || raw === '' ? '–' : String(raw);
+      return `<td data-c="${cIdx}" class="${isNum ? 'num' : ''}" title="${esc(disp)}">${esc(disp)}</td>`;
+    }).join('');
+    return `<tr data-r="${rIdx}" class="${isSel ? 'row-selected' : ''}"><td class="sheet-rn"><div class="sheet-rn-inner"><input type="checkbox" class="sheet-row-chk" data-r="${rIdx}" ${isSel ? 'checked' : ''} aria-label="Pilih baris ${rn}"><span>${rn}</span><button type="button" class="sheet-row-edit-btn" data-edit-row="${rIdx}" title="Edit baris ${rn}">✏️</button><button type="button" class="sheet-row-del-btn" data-del-row="${rIdx}" title="Hapus baris ${rn}">🗑️</button></div></td>${cells}</tr>`;
+  }
+
   function renderSheet(data) {
     const tbl = $('#sheetTable');
     if (!tbl) return;
+    const renderJob = ++sheet.renderToken;
+    sheet.isCore = data.is_core !== false;
+    sheet.hasDeviceCol = data.has_device_col !== false;
+    sheet.hasDateCol = data.has_date_col !== false;
     sheet.columns = data.columns || [];
     sheet.pkFields = data.pk_fields || [];
     sheet.rows = data.rows || [];
@@ -1085,25 +1541,38 @@
     sheet.filteredTotal = data.filtered_total || 0;
     sheet.sortBy = data.sort_by || '';
     sheet.sortDir = data.sort_dir || 'desc';
+    sheet.tables = data.tables || sheet.tables || [];
+    sheet.selected.clear();
+    sheet.lastCheckedIdx = -1;
 
     const counts = data.table_counts || {};
-    $$('#sheetTabs .sheet-tab').forEach(btn => {
-      const t = btn.dataset.table;
-      btn.classList.toggle('on', t === sheet.table);
-      const sm = $('small', btn);
-      if (sm && counts[t] != null) sm.textContent = `(${num(counts[t])})`;
-    });
+    const tabsEl = $('#sheetTabs');
+    if (tabsEl && sheet.tables.length) {
+      tabsEl.innerHTML = sheet.tables.map(t => {
+        const icon = SHEET_TAB_ICONS[t.name] || '📋';
+        const cnt = counts[t.name] != null ? counts[t.name] : t.rows;
+        return `<button type="button" class="sheet-tab${t.name === sheet.table ? ' on' : ''}" data-table="${esc(t.name)}">${icon} ${esc(t.name)} <small>(${num(cnt)})</small></button>`;
+      }).join('');
+    } else if (tabsEl) {
+      $$('#sheetTabs .sheet-tab').forEach(btn => {
+        const t = btn.dataset.table;
+        btn.classList.toggle('on', t === sheet.table);
+        const sm = $('small', btn);
+        if (sm && counts[t] != null) sm.textContent = `(${num(counts[t])})`;
+      });
+    }
 
     const sub = $('#sheetSubtitle');
     if (sub) {
-      sub.textContent = `Tabel ${sheet.table} · ${num(sheet.filteredTotal)} baris cocok dari total ${num(sheet.total)} baris tersimpan`;
+      const truncNote = data.truncated ? ` · dibatasi ${num(data.max_rows || 50000)} baris pertama` : '';
+      sub.textContent = `Tabel ${sheet.table} · ${num(sheet.filteredTotal)} baris cocok dari total ${num(sheet.total)} baris tersimpan${truncNote}`;
     }
 
     const lettersHtml = `<tr class="sheet-letters"><th class="sheet-rn-col">#</th>${
       sheet.columns.map((_, i) => `<th>${colLetter(i)}</th>`).join('')
     }</tr>`;
 
-    const colsHtml = `<tr class="sheet-cols"><th class="sheet-rn-col">No</th>${
+    const colsHtml = `<tr class="sheet-cols"><th class="sheet-rn-col"><div class="sheet-rn-inner"><input type="checkbox" id="sheetSelectAll" class="sheet-all-chk" title="Pilih semua baris di halaman ini"><span>No</span></div></th>${
       sheet.columns.map(c => {
         const isNum = c.type === 'int' || c.type === 'num';
         const isSorted = sheet.sortBy === c.key;
@@ -1118,20 +1587,28 @@
     if (!sheet.rows.length) {
       tbody.innerHTML = `<tr><td class="sheet-loading" colspan="${sheet.columns.length + 1}">Tidak ada data yang cocok dengan filter saat ini.</td></tr>`;
     } else {
-      tbody.innerHTML = sheet.rows.map((row, rIdx) => {
-        const rn = sheet.offset + rIdx + 1;
-        const cells = sheet.columns.map((c, cIdx) => {
-          const isNum = c.type === 'int' || c.type === 'num';
-          const raw = row[c.key];
-          const disp = raw === null || raw === undefined || raw === '' ? '–' : String(raw);
-          return `<td data-c="${cIdx}" class="${isNum ? 'num' : ''}" title="${esc(disp)}">${esc(disp)}</td>`;
-        }).join('');
-        return `<tr data-r="${rIdx}"><td class="sheet-rn"><div class="sheet-rn-inner"><span>${rn}</span><button type="button" class="sheet-row-edit-btn" data-edit-row="${rIdx}" title="Edit baris ${rn}">✏️</button></div></td>${cells}</tr>`;
-      }).join('');
+      const FIRST_BATCH = 400;
+      const CHUNK_SIZE = 700;
+      const initialSlice = sheet.rows.slice(0, FIRST_BATCH);
+      tbody.innerHTML = initialSlice.map((row, idx) => buildSheetRowHtml(row, idx)).join('');
+      if (sheet.rows.length > FIRST_BATCH) {
+        let pos = FIRST_BATCH;
+        const appendNext = () => {
+          if (renderJob !== sheet.renderToken || !sheet.open) return;
+          const end = Math.min(sheet.rows.length, pos + CHUNK_SIZE);
+          let html = '';
+          for (let i = pos; i < end; i++) html += buildSheetRowHtml(sheet.rows[i], i);
+          tbody.insertAdjacentHTML('beforeend', html);
+          pos = end;
+          if (pos < sheet.rows.length) requestAnimationFrame(appendNext);
+        };
+        requestAnimationFrame(appendNext);
+      }
     }
 
-    const totalPages = Math.max(1, Math.ceil(sheet.filteredTotal / sheet.limit));
-    const curPage = Math.min(totalPages, Math.floor(sheet.offset / sheet.limit) + 1);
+    const perPage = sheet.limit > 0 ? sheet.limit : Math.max(1, sheet.filteredTotal);
+    const totalPages = sheet.limit > 0 ? Math.max(1, Math.ceil(sheet.filteredTotal / perPage)) : 1;
+    const curPage = sheet.limit > 0 ? Math.min(totalPages, Math.floor(sheet.offset / perPage) + 1) : 1;
     const startRow = sheet.filteredTotal === 0 ? 0 : sheet.offset + 1;
     const endRow = Math.min(sheet.filteredTotal, sheet.offset + sheet.rows.length);
 
@@ -1142,11 +1619,12 @@
     if ($('#sheetPageLabel')) $('#sheetPageLabel').textContent = `Hal ${num(curPage)} / ${num(totalPages)}`;
     if ($('#sheetFirstBtn')) $('#sheetFirstBtn').disabled = sheet.offset <= 0;
     if ($('#sheetPrevBtn')) $('#sheetPrevBtn').disabled = sheet.offset <= 0;
-    if ($('#sheetNextBtn')) $('#sheetNextBtn').disabled = sheet.offset + sheet.limit >= sheet.filteredTotal;
-    if ($('#sheetLastBtn')) $('#sheetLastBtn').disabled = sheet.offset + sheet.limit >= sheet.filteredTotal;
+    if ($('#sheetNextBtn')) $('#sheetNextBtn').disabled = sheet.limit <= 0 || (sheet.offset + perPage >= sheet.filteredTotal);
+    if ($('#sheetLastBtn')) $('#sheetLastBtn').disabled = sheet.limit <= 0 || (sheet.offset + perPage >= sheet.filteredTotal);
 
     updateSheetCsvLink();
     syncSheetDateInputs();
+    updateSheetSelectionUi();
     if (sheet.rows.length > 0) selectSheetCell(0, 0, false);
     else selectSheetCell(-1, -1, false);
   }
@@ -1164,17 +1642,16 @@
         limit: String(sheet.limit),
         offset: String(sheet.offset),
       });
-      if (sheet.device && sheet.device !== 'all') p.set('device_id', sheet.device);
-      if (sheet.start && (sheet.table === 'readings' || sheet.table === 'events')) p.set('start_date', sheet.start);
-      if (sheet.end && (sheet.table === 'readings' || sheet.table === 'events')) p.set('end_date', sheet.end);
+      if (sheet.device && sheet.device !== 'all' && sheet.hasDeviceCol) p.set('device_id', sheet.device);
+      if (sheet.start && sheet.hasDateCol) p.set('start_date', sheet.start);
+      if (sheet.end && sheet.hasDateCol) p.set('end_date', sheet.end);
       if (sheet.q) p.set('q', sheet.q);
       if (sheet.sortBy) {
         p.set('sort_by', sheet.sortBy);
         p.set('sort_dir', sheet.sortDir || 'desc');
       }
       const res = await fetch(apiUrl('/api/db/sheet?' + p.toString()), { cache: 'no-store' });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const data = await res.json();
+      const data = await readJsonResponse(res);
       renderSheet(data);
       if (resetScroll && $('#sheetGridBox')) {
         $('#sheetGridBox').scrollTop = 0;
@@ -1189,8 +1666,8 @@
 
   function openSheet(tableName) {
     sheet.open = true;
-    if (tableName && ['readings', 'events', 'devices', 'device_settings'].includes(tableName)) {
-      sheet.table = tableName;
+    if (tableName) {
+      sheet.table = String(tableName);
       sheet.offset = 0;
       sheet.sortBy = '';
     }
@@ -1204,6 +1681,7 @@
 
   function closeSheet() {
     sheet.open = false;
+    sheet.renderToken++;
     if ($('#dbSheetView')) $('#dbSheetView').hidden = true;
     if ($('#dbSummaryView')) $('#dbSummaryView').hidden = false;
     loadDatabase(true);
@@ -1215,6 +1693,26 @@
   if ($('#sheetReloadBtn')) $('#sheetReloadBtn').addEventListener('click', () => loadSheet(false));
   if ($('#dbTables')) {
     $('#dbTables').addEventListener('click', e => {
+      const actBtn = e.target.closest('button[data-db-action]');
+      if (actBtn) {
+        e.stopPropagation();
+        const tbl = actBtn.dataset.table;
+        const action = actBtn.dataset.dbAction;
+        if (action === 'open') {
+          openSheet(tbl);
+        } else if (action === 'truncate' || action === 'drop') {
+          openDbDeleteModal({
+            table: tbl,
+            mode: action,
+            totalRows: Number(actBtn.dataset.rows || 0),
+            filteredRows: 0,
+            isCore: actBtn.dataset.core === '1',
+            pks: [],
+            fromSheet: false,
+          });
+        }
+        return;
+      }
       const tr = e.target.closest('tr[data-sheet-table]');
       if (tr) openSheet(tr.dataset.sheetTable);
     });
@@ -1261,7 +1759,8 @@
   }
   if ($('#sheetLimit')) {
     $('#sheetLimit').addEventListener('change', e => {
-      sheet.limit = Math.max(1, parseInt(e.target.value, 10) || 250);
+      const parsed = parseInt(e.target.value, 10);
+      sheet.limit = parsed === 0 ? 0 : Math.max(1, parsed || 500);
       sheet.offset = 0;
       loadSheet(true);
     });
@@ -1309,7 +1808,7 @@
   }
   if ($('#sheetNextBtn')) {
     $('#sheetNextBtn').addEventListener('click', () => {
-      if (sheet.offset + sheet.limit < sheet.filteredTotal) {
+      if (sheet.limit > 0 && sheet.offset + sheet.limit < sheet.filteredTotal) {
         sheet.offset += sheet.limit;
         loadSheet(true);
       }
@@ -1317,6 +1816,7 @@
   }
   if ($('#sheetLastBtn')) {
     $('#sheetLastBtn').addEventListener('click', () => {
+      if (sheet.limit <= 0) return;
       const lastOff = Math.max(0, Math.floor((Math.max(1, sheet.filteredTotal) - 1) / sheet.limit) * sheet.limit);
       if (lastOff !== sheet.offset) {
         sheet.offset = lastOff;
@@ -1327,6 +1827,46 @@
 
   if ($('#sheetTable')) {
     $('#sheetTable').addEventListener('click', e => {
+      const allChk = e.target.closest('#sheetSelectAll');
+      if (allChk) {
+        const checked = !!allChk.checked;
+        for (let i = 0; i < sheet.rows.length; i++) setRowChecked(i, checked);
+        sheet.lastCheckedIdx = -1;
+        updateSheetSelectionUi();
+        return;
+      }
+      const rowChk = e.target.closest('input.sheet-row-chk');
+      if (rowChk) {
+        const rIdx = +rowChk.dataset.r;
+        const checked = !!rowChk.checked;
+        if (e.shiftKey && sheet.lastCheckedIdx >= 0 && sheet.lastCheckedIdx < sheet.rows.length) {
+          const lo = Math.min(sheet.lastCheckedIdx, rIdx);
+          const hi = Math.max(sheet.lastCheckedIdx, rIdx);
+          for (let i = lo; i <= hi; i++) setRowChecked(i, checked);
+        } else {
+          setRowChecked(rIdx, checked);
+        }
+        sheet.lastCheckedIdx = rIdx;
+        updateSheetSelectionUi();
+        return;
+      }
+      const delBtn = e.target.closest('button[data-del-row]');
+      if (delBtn) {
+        const rIdx = +delBtn.dataset.delRow;
+        if (rIdx >= 0 && rIdx < sheet.rows.length) {
+          openDbDeleteModal({
+            table: sheet.table,
+            mode: 'pks',
+            totalRows: sheet.total,
+            filteredRows: sheet.filteredTotal,
+            isCore: sheet.isCore,
+            pks: [rowPrimaryKey(sheet.rows[rIdx])],
+            fromSheet: true,
+            singleLabel: `baris #${sheet.offset + rIdx + 1}`,
+          });
+        }
+        return;
+      }
       const editBtn = e.target.closest('button[data-edit-row]');
       if (editBtn) {
         openSheetEditModal(+editBtn.dataset.editRow);
@@ -1352,6 +1892,7 @@
       }
     });
     $('#sheetTable').addEventListener('dblclick', e => {
+      if (e.target.closest('input.sheet-row-chk, button')) return;
       const td = e.target.closest('tbody td[data-c]');
       if (td) {
         const tr = td.closest('tr[data-r]');
@@ -1474,6 +2015,297 @@
       if (sheet.activeRow >= 0) openSheetEditModal(sheet.activeRow);
     });
   }
+  if ($('#sheetDeleteRowBtn')) {
+    $('#sheetDeleteRowBtn').addEventListener('click', () => {
+      const rIdx = sheet.activeRow;
+      if (rIdx < 0 || rIdx >= sheet.rows.length) return;
+      openDbDeleteModal({
+        table: sheet.table,
+        mode: 'pks',
+        totalRows: sheet.total,
+        filteredRows: sheet.filteredTotal,
+        isCore: sheet.isCore,
+        pks: [rowPrimaryKey(sheet.rows[rIdx])],
+        fromSheet: true,
+        singleLabel: `baris #${sheet.offset + rIdx + 1}`,
+      });
+    });
+  }
+  if ($('#deleteRowFromModalBtn')) {
+    $('#deleteRowFromModalBtn').addEventListener('click', () => {
+      const rIdx = sheet.editingRowIdx;
+      if (rIdx < 0 || rIdx >= sheet.rows.length) return;
+      const pk = rowPrimaryKey(sheet.rows[rIdx]);
+      closeSheetEditModal();
+      openDbDeleteModal({
+        table: sheet.table,
+        mode: 'pks',
+        totalRows: sheet.total,
+        filteredRows: sheet.filteredTotal,
+        isCore: sheet.isCore,
+        pks: [pk],
+        fromSheet: true,
+        singleLabel: `baris #${sheet.offset + rIdx + 1}`,
+      });
+    });
+  }
+  if ($('#sheetDeleteSelBtn')) {
+    $('#sheetDeleteSelBtn').addEventListener('click', () => {
+      const pks = [...sheet.selected]
+        .filter(i => i >= 0 && i < sheet.rows.length)
+        .map(i => rowPrimaryKey(sheet.rows[i]));
+      if (!pks.length) {
+        toast('Centang minimal 1 baris dulu', true);
+        return;
+      }
+      openDbDeleteModal({
+        table: sheet.table,
+        mode: 'pks',
+        totalRows: sheet.total,
+        filteredRows: sheet.filteredTotal,
+        isCore: sheet.isCore,
+        pks,
+        fromSheet: true,
+      });
+    });
+  }
+  if ($('#sheetDeleteMenuBtn')) {
+    $('#sheetDeleteMenuBtn').addEventListener('click', () => {
+      const pks = [...sheet.selected]
+        .filter(i => i >= 0 && i < sheet.rows.length)
+        .map(i => rowPrimaryKey(sheet.rows[i]));
+      const defaultMode = pks.length
+        ? 'pks'
+        : (sheet.filteredTotal > 0 && sheet.filteredTotal < sheet.total ? 'filtered' : (sheet.total > 0 ? 'truncate' : 'drop'));
+      openDbDeleteModal({
+        table: sheet.table,
+        mode: defaultMode,
+        totalRows: sheet.total,
+        filteredRows: sheet.filteredTotal,
+        isCore: sheet.isCore,
+        pks,
+        fromSheet: true,
+      });
+    });
+  }
+
+  /* ---- modal hapus data & hapus tabel fleksibel ---- */
+  const dbDelCtx = {
+    table: '',
+    mode: 'pks',
+    totalRows: 0,
+    filteredRows: 0,
+    isCore: true,
+    pks: [],
+    fromSheet: false,
+    singleLabel: '',
+  };
+
+  function selectedDbDelMode() {
+    const chk = $('input[name="dbDelMode"]:checked');
+    return chk ? chk.value : dbDelCtx.mode;
+  }
+
+  function syncDbDeleteModalUi() {
+    const mode = selectedDbDelMode();
+    dbDelCtx.mode = mode;
+    const warnBox = $('#dbDeleteWarnBox');
+    const warnText = $('#dbDeleteWarnText');
+    const confirmWrap = $('#dbDeleteConfirmWrap');
+    const confirmInp = $('#dbDeleteConfirmInput');
+    const confirmBtn = $('#confirmDbDeleteBtn');
+
+    let warnMsg = '';
+    if (mode === 'drop') {
+      warnMsg = dbDelCtx.isCore
+        ? `Tabel "${dbDelCtx.table}" adalah tabel inti sistem. Setelah dihapus, strukturnya bisa dibuat ulang kapan saja lewat tombol "Buat Ulang Tabel Sistem" di halaman Ringkasan Database.`
+        : `Tabel "${dbDelCtx.table}" beserta seluruh ${num(dbDelCtx.totalRows)} baris dan strukturnya akan dihapus permanen (DROP TABLE).`;
+    } else if (mode === 'truncate') {
+      warnMsg = `Seluruh ${num(dbDelCtx.totalRows)} baris di tabel "${dbDelCtx.table}" akan dikosongkan dan nomor urut ID di-reset ke 1.`;
+    } else if (mode === 'filtered') {
+      warnMsg = `Sebanyak ${num(dbDelCtx.filteredRows)} baris yang cocok dengan filter aktif di tabel "${dbDelCtx.table}" akan dihapus permanen.`;
+    } else if (dbDelCtx.table === 'devices') {
+      warnMsg = `Menghapus baris di tabel "devices" akan mencabut pendaftaran perangkat tersebut dari dashboard.`;
+    }
+
+    if (warnBox && warnText) {
+      warnBox.hidden = !warnMsg;
+      warnText.textContent = warnMsg;
+    }
+
+    const needTypedConfirm = mode === 'drop';
+    if (confirmWrap) confirmWrap.hidden = !needTypedConfirm;
+    if ($('#dbDeleteConfirmExpected')) $('#dbDeleteConfirmExpected').textContent = dbDelCtx.table;
+    if (confirmBtn) {
+      if (needTypedConfirm && confirmInp) {
+        confirmBtn.disabled = confirmInp.value.trim() !== dbDelCtx.table;
+      } else {
+        confirmBtn.disabled = false;
+      }
+      const labelMap = {
+        pks: `🗑️ Hapus ${num(dbDelCtx.pks.length)} Baris`,
+        filtered: `🗑️ Hapus ${num(dbDelCtx.filteredRows)} Baris Filter`,
+        truncate: `🧹 Kosongkan Tabel`,
+        drop: `💥 Hapus Tabel Permanen`,
+      };
+      confirmBtn.textContent = labelMap[mode] || '🗑️ Hapus Sekarang';
+    }
+  }
+
+  function openDbDeleteModal(opts) {
+    const modal = $('#dbDeleteModal');
+    if (!modal) return;
+    dbDelCtx.table = opts.table || sheet.table;
+    dbDelCtx.mode = opts.mode || 'pks';
+    dbDelCtx.totalRows = Number(opts.totalRows || 0);
+    dbDelCtx.filteredRows = Number(opts.filteredRows || 0);
+    dbDelCtx.isCore = !!opts.isCore;
+    dbDelCtx.pks = Array.isArray(opts.pks) ? opts.pks : [];
+    dbDelCtx.fromSheet = !!opts.fromSheet;
+    dbDelCtx.singleLabel = opts.singleLabel || '';
+
+    if ($('#dbDeleteTableName')) $('#dbDeleteTableName').textContent = dbDelCtx.table;
+    const typeEl = $('#dbDeleteTableType');
+    if (typeEl) {
+      typeEl.textContent = dbDelCtx.isCore ? 'Tabel Inti' : 'Tabel Kustom';
+      typeEl.className = 'chip ' + (dbDelCtx.isCore ? 'warn' : 'off');
+    }
+    if ($('#dbDeleteSub')) {
+      $('#dbDeleteSub').textContent = dbDelCtx.singleLabel
+        ? `Konfirmasi penghapusan ${dbDelCtx.singleLabel} pada tabel ${dbDelCtx.table}.`
+        : `Pilih cakupan penghapusan data atau hapus tabel ${dbDelCtx.table}.`;
+    }
+    if ($('#dbDelSelCount')) $('#dbDelSelCount').textContent = num(dbDelCtx.pks.length);
+    if ($('#dbDelFiltCount')) $('#dbDelFiltCount').textContent = num(dbDelCtx.filteredRows);
+    if ($('#dbDelTotalCount')) $('#dbDelTotalCount').textContent = num(dbDelCtx.totalRows);
+    if ($('#dbDelFiltHint')) {
+      const parts = [];
+      if (dbDelCtx.fromSheet) {
+        if (sheet.device && sheet.device !== 'all' && sheet.hasDeviceCol) parts.push(`perangkat=${sheet.device}`);
+        if (sheet.start && sheet.hasDateCol) parts.push(`dari=${sheet.start}`);
+        if (sheet.end && sheet.hasDateCol) parts.push(`sampai=${sheet.end}`);
+        if (sheet.q) parts.push(`cari="${sheet.q}"`);
+      }
+      $('#dbDelFiltHint').textContent = parts.length
+        ? `Filter aktif: ${parts.join(' · ')}`
+        : 'Menghapus semua data yang cocok dengan filter perangkat/tanggal/pencarian.';
+    }
+
+    const enabledMap = {
+      pks: dbDelCtx.pks.length > 0,
+      filtered: dbDelCtx.fromSheet && dbDelCtx.filteredRows > 0,
+      truncate: dbDelCtx.totalRows > 0,
+      drop: true,
+    };
+    $$('#dbDeleteModes .db-del-opt').forEach(lbl => {
+      const m = lbl.dataset.modeWrap;
+      const ok = !!enabledMap[m];
+      const inp = $('input[type="radio"]', lbl);
+      lbl.classList.toggle('is-disabled', !ok);
+      if (inp) {
+        inp.disabled = !ok;
+        inp.checked = ok && m === dbDelCtx.mode;
+      }
+    });
+    if (!enabledMap[dbDelCtx.mode]) {
+      const fallback = Object.keys(enabledMap).find(k => enabledMap[k]) || 'drop';
+      const inp = $(`#dbDeleteModes input[value="${fallback}"]`);
+      if (inp) inp.checked = true;
+      dbDelCtx.mode = fallback;
+    }
+
+    if ($('#dbDeleteConfirmInput')) $('#dbDeleteConfirmInput').value = '';
+    syncDbDeleteModalUi();
+    modal.hidden = false;
+  }
+
+  function closeDbDeleteModal() {
+    if ($('#dbDeleteModal')) $('#dbDeleteModal').hidden = true;
+  }
+
+  $$('#dbDeleteModes input[name="dbDelMode"]').forEach(inp => {
+    inp.addEventListener('change', syncDbDeleteModalUi);
+  });
+  if ($('#dbDeleteConfirmInput')) {
+    $('#dbDeleteConfirmInput').addEventListener('input', syncDbDeleteModalUi);
+  }
+  if ($('#closeDbDeleteBtn')) $('#closeDbDeleteBtn').addEventListener('click', closeDbDeleteModal);
+  if ($('#cancelDbDeleteBtn')) $('#cancelDbDeleteBtn').addEventListener('click', closeDbDeleteModal);
+  if ($('#dbDeleteModal')) {
+    $('#dbDeleteModal').addEventListener('click', e => {
+      if (e.target === $('#dbDeleteModal')) closeDbDeleteModal();
+    });
+  }
+  if ($('#dbDeleteForm')) {
+    $('#dbDeleteForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const mode = selectedDbDelMode();
+      const table = dbDelCtx.table;
+      const btn = $('#confirmDbDeleteBtn');
+      if (mode === 'drop') {
+        const typed = $('#dbDeleteConfirmInput') ? $('#dbDeleteConfirmInput').value.trim() : '';
+        if (typed !== table) {
+          toast(`Ketik "${table}" persis untuk mengonfirmasi hapus tabel`, true);
+          return;
+        }
+      }
+      if (btn) { btn.disabled = true; btn.textContent = '⏳ Memproses…'; }
+      try {
+        if (mode === 'drop') {
+          const res = await fetch(apiUrl(`/api/db/tables/${encodeURIComponent(table)}`), { method: 'DELETE' });
+          await readJsonResponse(res);
+          toast(`Tabel "${table}" berhasil dihapus permanen`);
+        } else {
+          const payload = { table, mode, reset_identity: true };
+          if (mode === 'pks') payload.pks = dbDelCtx.pks;
+          if (mode === 'filtered' && dbDelCtx.fromSheet) {
+            if (sheet.device && sheet.device !== 'all' && sheet.hasDeviceCol) payload.device_id = sheet.device;
+            if (sheet.start && sheet.hasDateCol) payload.start_date = sheet.start;
+            if (sheet.end && sheet.hasDateCol) payload.end_date = sheet.end;
+            if (sheet.q) payload.q = sheet.q;
+          }
+          const res = await fetch(apiUrl('/api/db/sheet/delete'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const out = await readJsonResponse(res);
+          if (mode === 'truncate') {
+            toast(`Tabel "${table}" berhasil dikosongkan`);
+          } else {
+            toast(`${num(out.deleted || 0)} baris dari "${table}" dihapus`);
+          }
+        }
+        closeDbDeleteModal();
+        if (table === 'devices') await loadDevices();
+        if (sheet.open) {
+          if (mode === 'drop' && table === sheet.table) {
+            const remaining = (sheet.tables || []).filter(t => t.name !== table);
+            if (remaining.length) {
+              sheet.table = remaining[0].name;
+              sheet.offset = 0;
+              sheet.sortBy = '';
+              await loadSheet(true);
+            } else {
+              closeSheet();
+            }
+          } else {
+            if (mode === 'truncate') sheet.offset = 0;
+            else if (sheet.limit > 0 && sheet.offset > 0 && sheet.rows.length <= dbDelCtx.pks.length) {
+              sheet.offset = Math.max(0, sheet.offset - sheet.limit);
+            }
+            await loadSheet(false);
+          }
+        } else {
+          await loadDatabase(true);
+        }
+      } catch (err) {
+        toast('Gagal menghapus: ' + err.message, true);
+      } finally {
+        syncDbDeleteModalUi();
+      }
+    });
+  }
   if ($('#sheetCellVal')) {
     $('#sheetCellVal').addEventListener('keydown', e => {
       if (e.key === 'Enter' && !$('#sheetCellVal').readOnly) {
@@ -1578,12 +2410,14 @@
     $$('#modeSeg button').forEach(b => b.classList.toggle('on', b.dataset.m === d.mode));
     $('#manual').disabled = !manual;
     if (!active($('#m1'))) { $('#m1').value = d.motor1; $('#o1').textContent = d.motor1; }
-    if (!active($('#m2'))) { $('#m2').value = d.motor2; $('#o2').textContent = d.motor2; }
     if (!active($('#r1'))) $('#r1').checked = d.relay1;
     if (!active($('#r2'))) $('#r2').checked = d.relay2;
     if (force || !st.cfgFilled) {
       const c = cfgOf(d);
-      Object.keys(DEF).forEach(k => { if (!active($('#c-' + k))) $('#c-' + k).value = c[k]; });
+      Object.keys(DEF).forEach(k => {
+        const el = $('#c-' + k);
+        if (el && !active(el)) el.value = c[k];
+      });
       st.cfgFilled = true;
     }
   }
@@ -1598,20 +2432,25 @@
       dm.textContent = 'Mode: ' + (m === 'manual' ? 'Manual' : 'Otomatis');
       dm.className = 'chip' + (m === 'manual' ? ' warn' : '');
     }
-    if (m === 'manual') sendCmd({ mode: 'manual', m1: +$('#m1').value, m2: +$('#m2').value, r1: +$('#r1').checked, r2: +$('#r2').checked }, 'Mode manual aktif');
+    if (m === 'manual') sendCmd({ mode: 'manual', m1: +$('#m1').value, r1: +$('#r1').checked, r2: +$('#r2').checked }, 'Mode manual aktif');
     else sendCmd({ mode: 'auto' }, 'Mode otomatis aktif');
   });
   let deb = {};
   const debounce = (k, fn) => { clearTimeout(deb[k]); deb[k] = setTimeout(fn, 250); };
-  ['m1', 'm2'].forEach((id, i) => $('#' + id).addEventListener('input', e => {
-    $('#o' + (i + 1)).textContent = e.target.value;
-    debounce(id, () => sendCmd({ [id]: +e.target.value }, 'Kecepatan diubah'));
-  }));
+  $('#m1').addEventListener('input', e => {
+    $('#o1').textContent = e.target.value;
+    debounce('m1', () => sendCmd({ m1: +e.target.value }, 'Kecepatan diubah'));
+  });
   ['r1', 'r2'].forEach(id => $('#' + id).addEventListener('change', e => sendCmd({ [id]: +e.target.checked }, 'Relay diubah')));
   $('#cfgForm').addEventListener('submit', e => {
     e.preventDefault();
     const cfg = {};
-    for (const k of Object.keys(DEF)) { const v = parseFloat($('#c-' + k).value); if (!isNaN(v)) cfg[k] = v; }
+    for (const k of Object.keys(DEF)) {
+      const el = $('#c-' + k);
+      if (!el) continue;
+      const v = parseFloat(el.value);
+      if (!isNaN(v)) cfg[k] = v;
+    }
     sendCmd({ cfg }, 'Ambang batas tersimpan');
   });
 
@@ -1763,9 +2602,13 @@
       const hStr = isOnline && d.humidity != null ? f(d.humidity, 0) + ' %' : '–';
       const gStr = isOnline && d.gas != null ? d.gas : '–';
       const lStr = isOnline && d.light != null ? d.light : '–';
-      const sStr = isOnline ? (d.sound_value != null ? `${d.sound_value} (${d.sound ? 'Ya' : 'Tidak'})` : (d.sound ? 'Ya' : 'Tidak')) : '–';
+      const sndDb = soundDbOf(d);
+      const sStr = isOnline
+        ? (sndDb != null
+            ? `${sndDb.toFixed(1)} dB${d.sound_value != null ? ` (${d.sound_value} ADC)` : ''}`
+            : (d.sound ? 'Ya' : 'Tidak'))
+        : '–';
       const m1Str = isOnline && (d.motor1 || 0) > 0 ? `${d.motor1} PWM` : 'Mati';
-      const m2Str = isOnline && (d.motor2 || 0) > 0 ? `${d.motor2} PWM` : 'Mati';
       const r1Str = isOnline && d.relay1 ? 'ON' : 'OFF';
       const r2Str = isOnline && d.relay2 ? 'ON' : 'OFF';
       const lastStr = isOnline && r.last_seen ? timeOf(r.last_seen, true) : 'Belum pernah';
@@ -1817,18 +2660,17 @@
               <span class="dev-m-val">${hStr}</span>
             </div>
             <div class="dev-metric-item">
-              <span class="dev-m-label">⚠️ Gas MQ-2</span>
+              <span class="dev-m-label">⚠️ Gas MQ-135</span>
               <span class="dev-m-val">${gStr}</span>
             </div>
             <div class="dev-metric-item">
-              <span class="dev-m-label">💡 Cahaya LDR</span>
+              <span class="dev-m-label">💡 Cahaya</span>
               <span class="dev-m-val">${lStr}</span>
             </div>
           </div>
 
           <div class="dev-acts">
-            <span class="dev-act-pill ${(d.motor1 || 0) > 0 ? 'pwm-on' : ''}">🌀 Kipas 1: ${m1Str}</span>
-            <span class="dev-act-pill ${(d.motor2 || 0) > 0 ? 'pwm-on' : ''}">🌀 Kipas 2: ${m2Str}</span>
+            <span class="dev-act-pill ${(d.motor1 || 0) > 0 ? 'pwm-on' : ''}">🌀 Kipas: ${m1Str}</span>
             <span class="dev-act-pill ${d.relay1 ? 'on' : ''}">⚡ Relay 1: ${r1Str}</span>
             <span class="dev-act-pill ${d.relay2 ? 'on' : ''}">💡 Relay 2: ${r2Str}</span>
             <span class="dev-act-pill ${d.sound ? 'on' : ''}">🔊 Suara: ${sStr}</span>
@@ -1838,6 +2680,7 @@
             <div class="dev-card-actions">
               <button type="button" class="btn primary" style="flex:1;" data-action="inspect" data-id="${esc(r.device_id)}">Pantau Detail ➔</button>
               <button type="button" class="btn" data-action="ctrl" data-id="${esc(r.device_id)}" title="Buka Kontrol Aktuator">⚙️ Kontrol</button>
+              <button type="button" class="btn" data-action="room" data-id="${esc(r.device_id)}" title="Edit nama ruangan, lokasi & status">✏️ Edit</button>
               <button type="button" class="btn" data-action="token" data-id="${esc(r.device_id)}" title="Lihat Auth Token">🔑 Token</button>
               <button type="button" class="btn" style="color:var(--red); padding:8px 10px;" data-action="del" data-id="${esc(r.device_id)}" title="Hapus Perangkat">✕</button>
             </div>
@@ -1858,6 +2701,8 @@
           } else if (action === 'ctrl') {
             selectDevice(id);
             location.hash = '#kontrol';
+          } else if (action === 'room') {
+            openRoomModal(id);
           } else if (action === 'token') {
             openTokenModal(id);
           } else if (action === 'del') {
@@ -1895,6 +2740,7 @@
         <td><code>${esc(r.topic_data)}</code></td>
         <td>
           <button class="btn" style="padding:4px 8px; font-size:12px; margin-right:4px;" data-pick="${esc(r.device_id)}">Pilih</button>
+          <button class="btn" style="padding:4px 8px; font-size:12px; margin-right:4px;" data-room="${esc(r.device_id)}" title="Edit nama ruangan & lokasi">✏️ Edit</button>
           <button class="btn" style="padding:4px 8px; font-size:12px; margin-right:4px;" data-tok="${esc(r.device_id)}" title="Lihat Auth Token">🔑 Token</button>
           <button class="btn" style="padding:4px 8px; font-size:12px; color:var(--red);" data-del="${esc(r.device_id)}">Hapus</button>
         </td>
@@ -1906,6 +2752,10 @@
         selectDevice(btn.dataset.pick);
         location.hash = '#dashboard';
       });
+    });
+
+    $$('#pairTable [data-room]').forEach(btn => {
+      btn.addEventListener('click', () => openRoomModal(btn.dataset.room));
     });
 
     $$('#pairTable [data-tok]').forEach(btn => {
@@ -1932,7 +2782,7 @@
     if (!confirm(`Hapus / batalkan pairing perangkat "${id}"?`)) return;
     try {
       const res = await fetch(apiUrl(`/api/devices/${encodeURIComponent(id)}?purge=true`), { method: 'DELETE' });
-      if (!res.ok) throw new Error((await res.json()).detail || res.status);
+      await readJsonResponse(res);
       toast(`Perangkat ${id} dihapus`);
       await loadDevices();
       await loadPairingTable();
@@ -1940,6 +2790,107 @@
       toast('Gagal menghapus: ' + err.message, true);
     }
   }
+
+  /* ------------------------------------------------------------ edit ruangan / perangkat */
+  let roomEditingId = '';
+
+  function openRoomModal(devId) {
+    const modal = $('#roomModal');
+    if (!modal) return;
+    const dev = deviceOf(devId);
+    if (!dev) {
+      toast('Perangkat tidak ditemukan. Muat ulang daftar perangkat.', true);
+      return;
+    }
+    roomEditingId = dev.device_id;
+    $('#roomDeviceId').textContent = dev.device_id;
+    const statusEl = $('#roomDeviceStatus');
+    if (statusEl) {
+      statusEl.textContent = dev.online ? 'Online' : 'Offline';
+      statusEl.className = 'chip' + (dev.online ? '' : ' off');
+      if (dev.online) {
+        statusEl.style.background = 'var(--ok-soft)';
+        statusEl.style.color = 'var(--ok)';
+      } else {
+        statusEl.style.background = '';
+        statusEl.style.color = '';
+      }
+    }
+    $('#roomName').value = dev.name || dev.device_id;
+    $('#roomLocation').value = dev.location || '';
+    $('#roomEnabled').checked = dev.enabled !== false;
+    modal.hidden = false;
+    setTimeout(() => { try { $('#roomName').focus(); $('#roomName').select(); } catch (e) {} }, 60);
+  }
+
+  function closeRoomModal() {
+    if ($('#roomModal')) $('#roomModal').hidden = true;
+    roomEditingId = '';
+  }
+
+  async function saveRoom(e) {
+    if (e) e.preventDefault();
+    const id = roomEditingId;
+    if (!id) return;
+    const name = ($('#roomName').value || '').trim();
+    const location = ($('#roomLocation').value || '').trim();
+    const enabled = !!$('#roomEnabled').checked;
+    if (!name) {
+      toast('Nama ruangan wajib diisi', true);
+      $('#roomName').focus();
+      return;
+    }
+
+    const btn = $('#saveRoomBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ Menyimpan…'; }
+    try {
+      const res = await fetch(apiUrl(`/api/devices/${encodeURIComponent(id)}`), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, location, enabled }),
+      });
+      const data = await readJsonResponse(res);
+      const dev = deviceOf(id);
+      if (dev) Object.assign(dev, {
+        name: data.name,
+        location: data.location,
+        enabled: data.enabled,
+        auth_token: data.auth_token || dev.auth_token,
+        device_key: data.device_key || dev.device_key,
+      });
+      fillDeviceSelect();
+      if (!$('#v-pairing').hidden) renderDeviceGrid();
+      if (!$('#v-database').hidden) loadDatabase(true);
+      closeRoomModal();
+      toast(`Ruangan ${data.name || id} berhasil diperbarui dan tersinkron`);
+      await loadDevices();
+      if (!$('#v-pairing').hidden) await loadPairingTable();
+    } catch (err) {
+      toast('Gagal menyimpan ruangan: ' + err.message, true);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '💾 Simpan Ruangan'; }
+    }
+  }
+
+  if ($('#editRoomBtn')) {
+    $('#editRoomBtn').addEventListener('click', () => {
+      if (!st.device) { toast('Pilih perangkat terlebih dahulu', true); return; }
+      openRoomModal(st.device);
+    });
+  }
+  if ($('#roomForm')) $('#roomForm').addEventListener('submit', saveRoom);
+  if ($('#closeRoomModalBtn')) $('#closeRoomModalBtn').addEventListener('click', closeRoomModal);
+  if ($('#cancelRoomBtn')) $('#cancelRoomBtn').addEventListener('click', closeRoomModal);
+  if ($('#roomModal')) {
+    $('#roomModal').addEventListener('click', e => {
+      if (e.target === $('#roomModal')) closeRoomModal();
+    });
+  }
+  addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    if ($('#dbQueryModal') && !$('#dbQueryModal').hidden) { closeDbQuery(); return; }
+    if ($('#roomModal') && !$('#roomModal').hidden) closeRoomModal();
+  });
 
   // Toggle kotak Add Device
   const addBox = $('#addDeviceBox');
@@ -2122,17 +3073,19 @@
 
       if (!devId) { toast('Device ID wajib diisi', true); return; }
 
+      if (isExternalStaticHost() && !st.apiBase) {
+        toast('Atur URL backend Raspberry Pi dulu lewat tombol 🌐 Server Backend.', true);
+        openServerModal();
+        return;
+      }
+
       try {
         const resp = await fetch(apiUrl('/api/devices'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ device_id: devId, name: devName, location: devLoc, token: devToken })
         });
-        if (!resp.ok) {
-          const j = await resp.json();
-          throw new Error(j.detail || resp.status);
-        }
-        const data = await resp.json();
+        const data = await readJsonResponse(resp);
         const activeToken = data.auth_token || data.device_key || devToken;
         if ($('#p-key')) $('#p-key').value = activeToken;
         updatePairSnippet(data.device_id, activeToken);
@@ -2158,7 +3111,9 @@
   function updateServerModalUi() {
     const cur = $('#serverCurrentUrl');
     const inp = $('#serverUrlInput');
+    const src = $('#serverSourceInfo');
     if (cur) cur.textContent = st.apiBase || 'Origin lokal (relatif /api)';
+    if (src) src.textContent = 'Sumber: ' + apiBaseSourceLabel();
     if (inp) inp.value = st.apiBase || '';
   }
 
@@ -2176,6 +3131,8 @@
 
   async function applyApiBase(nextBase) {
     st.apiBase = nextBase || '';
+    st.apiBaseSource = st.apiBase ? 'manual' : '';
+    st.apiBaseLocked = !!st.apiBase;
     try {
       if (st.apiBase) localStorage.setItem(API_STORAGE_KEY, st.apiBase);
       else localStorage.removeItem(API_STORAGE_KEY);
@@ -2201,8 +3158,18 @@
   if ($('#resetServerBtn')) {
     $('#resetServerBtn').addEventListener('click', async () => {
       await applyApiBase('');
-      if ($('#serverTestMsg')) $('#serverTestMsg').textContent = 'Kembali memakai origin lokal.';
-      toast('Backend diarahkan ke origin lokal');
+      const auto = await autoDiscoverBackend();
+      if (auto) {
+        connect();
+        await loadDevices();
+        await loadNetwork();
+        updateServerModalUi();
+        if ($('#serverTestMsg')) $('#serverTestMsg').textContent = 'Otomatis memakai backend dari environment Vercel: ' + st.apiBase;
+        toast('Backend otomatis: ' + st.apiBase);
+      } else {
+        if ($('#serverTestMsg')) $('#serverTestMsg').textContent = 'Kembali memakai origin lokal.';
+        toast('Backend diarahkan ke origin lokal');
+      }
       closeServerModal();
     });
   }
@@ -2233,11 +3200,22 @@
   }
 
   /* ------------------------------------------------------------ start */
-  setupDbAutoRefresh();
-  route(); setConn(); setupExportEvents(); updateExport(); loadDevices(); connect(); loadNetwork();
-  if (isExternalStaticHost() && !st.apiBase) {
-    setTimeout(() => {
-      toast('Atur URL Backend Cloudflare Tunnel lewat tombol 🌐 di kanan atas', true);
-    }, 600);
-  }
+  (async function start() {
+    // Di Vercel, cari URL backend dari /api/config (environment variable)
+    // sebelum membuka WebSocket dan memuat data.
+    await autoDiscoverBackend();
+    setupDbAutoRefresh();
+    route(); setConn(); setupExportEvents(); updateExport(); loadDevices(); connect(); loadNetwork();
+    // Sinkronisasi ringan: jika WebSocket terputus (mis. tunnel restart),
+    // daftar ruangan/perangkat tetap diperbarui secara berkala.
+    setInterval(() => { if (!document.hidden) loadDevices(); }, 15000);
+    addEventListener('visibilitychange', () => {
+      if (!document.hidden) { loadDevices(); loadNetwork(); }
+    });
+    if (isExternalStaticHost() && !st.apiBase) {
+      setTimeout(() => {
+        toast('Atur URL Backend Cloudflare Tunnel lewat tombol 🌐 di kanan atas', true);
+      }, 600);
+    }
+  })();
 })();

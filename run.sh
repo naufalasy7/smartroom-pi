@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Smart Room Comfort Mapping - launcher untuk Raspberry Pi OS (Debian Bookworm)
 # Pemakaian: ./run.sh [start|stop|restart|status|db|database|bridge|tunnel|simulate|simulate-all|stop-sim|devices|topics|pair|logs|autostart|no-autostart]
+# Tunnel: ./run.sh tunnel [start|stop|restart|status|url|env|logs]
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -481,6 +482,7 @@ start_tunnel() {
     echo "  Forward ke : http://127.0.0.1:$HTTP_PORT"
     echo "  Log        : $LOG/tunnel.log"
     echo "  Vercel URL : masukkan $url di menu Server Backend (atau ?api=$url)"
+    echo "  Vercel ENV : SMARTROOM_API_BASE=$url (Settings > Environment Variables, lalu Redeploy)"
   else
     warn "Tunnel berjalan (PID $pid), namun URL belum muncul di $LOG/tunnel.log"
   fi
@@ -513,8 +515,16 @@ cmd_tunnel() {
     restart) stop_tunnel; start_tunnel ;;
     status)  status_tunnel ;;
     url)     tunnel_url; echo ;;
+    env)
+      local url; url="$(tunnel_url)"
+      if [[ -z "$url" ]]; then
+        err "Tunnel belum aktif. Jalankan dulu: ./run.sh tunnel start"
+        exit 1
+      fi
+      echo "SMARTROOM_API_BASE=$url"
+      ;;
     logs)    tail -n 40 -F "$LOG/tunnel.log" ;;
-    *) err "Pemakaian: ./run.sh tunnel [start|stop|restart|status|url|logs]"; exit 1 ;;
+    *) err "Pemakaian: ./run.sh tunnel [start|stop|restart|status|url|env|logs]"; exit 1 ;;
   esac
 }
 
@@ -565,5 +575,5 @@ case "${1:-start}" in
   database|dbwatch|rundatabase) shift; exec "$ROOT/rundatabase.sh" "$@" ;;
   autostart)      cmd_autostart ;;
   no-autostart)   sudo systemctl disable smartroom.service && ok "Autostart dimatikan" ;;
-  *) echo "Pemakaian: ./run.sh [start|stop|restart|status|db|database|bridge|tunnel [start|stop|restart|status|url|logs]|simulate [device-id]|simulate-all|stop-sim|devices|topics|pair <device-id> [nama] [lokasi]|logs|autostart|no-autostart]"; exit 1 ;;
+  *) echo "Pemakaian: ./run.sh [start|stop|restart|status|db|database|bridge|tunnel [start|stop|restart|status|url|env|logs]|simulate [device-id]|simulate-all|stop-sim|devices|topics|pair <device-id> [nama] [lokasi]|logs|autostart|no-autostart]"; exit 1 ;;
 esac

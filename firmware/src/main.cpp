@@ -12,7 +12,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <ArduinoJson.h>
-#include "DHT.h"
+#include <Adafruit_BME280.h>
 #include <zenoh-pico.h>
 #include "config.h"
 
@@ -25,23 +25,21 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 bool oledOk = false;
 
 // ===============================  PIN
-#define DHTPIN 4
-#define DHTTYPE DHT11
-#define MQ2_PIN 34
+#define MQ135_PIN 34
 #define LDR_PIN 35
-#define CZN_PIN 33              // ADC1_CH5 (aman dipakai bersamaan dengan Wi-Fi)
+#define MAX4466_PIN 33          // ADC1_CH5 (sensor suara analog MAX4466, aman dipakai bersamaan dengan Wi-Fi)
 #define RELAY1_PIN 16
 #define RELAY2_PIN 17
 #define MOTOR1_PWM 25
 #define MOTOR2_PWM 32
-DHT dht(DHTPIN, DHTTYPE);
+Adafruit_BME280 bme;            // BME280 via I2C (SDA 21 / SCL 22, alamat 0x76 atau 0x77)
 
 #define RELAY_ON LOW
 #define RELAY_OFF HIGH
 
 // ===============================  PENGATURAN
-#define MQ2_WARMUP_MS 20000UL   // MQ-2 butuh pemanasan sebelum pembacaannya dipercaya
-#define LOOP_MS 2000UL          // DHT11 minimal 1 dtk antar pembacaan
+#define MQ135_WARMUP_MS 20000UL // MQ-135 butuh pemanasan sebelum pembacaannya dipercaya
+#define LOOP_MS 2000UL          // BME280 dibaca tiap 2 dtk
 
 struct Cfg {                    // nilai awal = nilai di program lama; bisa diubah dari website
   float temp = 30.0f;           // kipas 1 ON jika suhu > temp
@@ -60,8 +58,9 @@ const int H_GAS = 100, H_LDR = 100;
 // ===============================  STATE
 float temp = NAN, hum = NAN;
 int gas = 0, ldr = 0, snd = 0, sndVal = 0;
-bool dhtValid = false;
-int dhtFail = 0;
+float sndDb = 0.0f;
+bool bmeReady = false, bmeValid = false;
+int bmeFail = 0;
 
 bool manualMode = false;
 int manM1 = 0, manM2 = 0;
@@ -281,24 +280,51 @@ int readAvg(int pin) {
   return (int)(s / 8);
 }
 
+// MAX4466 menghasilkan sinyal AC di sekitar VCC/2 (~2048 ADC), sehingga
+// intensitas suara diukur dari amplitudo puncak-ke-puncak selama 50 ms.
+int readMax4466PeakToPeak(int pin) {
+  unsigned long start = millis();
+  int sigMax = 0;
+  int sigMin = 4095;
+  while (millis() - start < 50) {
+    int sample = analogRead(pin);
+    if (sample < 4096) {
+      if (sample > sigMax) sigMax = sample;
+      if (sample < sigMin) sigMin = sample;
+    }
+  }
+  return max(0, sigMax - sigMin);
+}
+
+#ifndef SOUND_DB_OFFSET
+#define SOUND_DB_OFFSET 0.0f
+#endif
+
+// Level suara relatif (dB) dari ADC MAX4466, rumus sama dengan backend.
+float max4466ToDb(int adc) {
+  float v = (float)constrain(adc, 1, 4095);
+  float db = 20.0f * log10f(v) + SOUND_DB_OFFSET;
+  return constrain(db, 0.0f, 120.0f);
+}
+
 void controlStep() {
   if (manualMode) {
     pwm1 = manM1; pwm2 = manM2;
     rel1 = manR1; rel2 = manR2;
     fan1 = pwm1 > 0; fan2 = pwm2 > 0;
   } else {
-    if (dhtValid) {
+    if (bmeValid) {
       if (!fan1 && temp > cfg.temp) fan1 = true;
       else if (fan1 && temp < cfg.temp - H_TEMP) fan1 = false;
       if (!fan2 && hum > cfg.hum) fan2 = true;
       else if (fan2 && hum < cfg.hum - H_HUM) fan2 = false;
     } else {
-      fan1 = fan2 = false;       // sama seperti program lama: DHT error -> motor mati
+      fan1 = fan2 = false;       // BME280 error -> motor mati
     }
     pwm1 = fan1 ? cfg.sp1 : 0;
     pwm2 = fan2 ? cfg.sp2 : 0;
 
-    bool warm = millis() < MQ2_WARMUP_MS;
+    bool warm = millis() < MQ135_WARMUP_MS;
     if (warm) rel1 = false;
     else if (!rel1 && gas > cfg.gas) rel1 = true;
     else if (rel1 && gas < cfg.gas - H_GAS) rel1 = false;
@@ -342,9 +368,10 @@ void publishState() {
   d["device_id"] = deviceId;
   d["token"] = deviceKey;
   d["key"] = deviceKey;
-  if (dhtValid) { d["t"] = roundf(temp * 10) / 10; d["h"] = roundf(hum * 10) / 10; }
+  if (bmeValid) { d["t"] = roundf(temp * 10) / 10; d["h"] = roundf(hum * 10) / 10; }
   else { d["t"] = nullptr; d["h"] = nullptr; }
   d["gas"] = gas; d["ldr"] = ldr; d["snd"] = snd; d["snd_val"] = sndVal;
+  d["snd_db"] = roundf(sndDb * 10) / 10;
   d["m1"] = pwm1; d["m2"] = pwm2; d["r1"] = rel1 ? 1 : 0; d["r2"] = rel2 ? 1 : 0;
   d["mode"] = manualMode ? "manual" : "auto";
   d["up"] = millis() / 1000; d["rssi"] = WiFi.RSSI();
@@ -366,16 +393,16 @@ void drawOled() {
   display.println("SMART ROOM MONITOR");
   display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
   display.setCursor(0, 13);
-  if (dhtValid) {
+  if (bmeValid) {
     display.printf("Suhu : %.1f C\n", temp);
     display.printf("Hum  : %.1f %%\n", hum);
   } else {
-    display.println("DHT11: Error");
+    display.println("BME280: Error");
     display.println("Hum  : Error");
   }
   display.printf("Gas  : %d\n", gas);
-  display.printf("Suara: %d (%s)\n", sndVal, snd ? "YA" : "OK");
-  display.printf("LDR  : %d\n", ldr);
+  display.printf("Suara:%4d %.1fdB %s\n", sndVal, sndDb, snd ? "ADA" : "OK");
+  display.printf("Cahaya:%d\n", ldr);
   display.setCursor(0, 56);
   display.printf("W:%s Z:%s %s", WiFi.status() == WL_CONNECTED ? "OK" : "--", zOk ? "OK" : "--", manualMode ? "MAN" : "AUTO");
   display.display();
@@ -383,15 +410,15 @@ void drawOled() {
 
 void printSerial() {
   Serial.printf("\n===== DATA SENSOR (%s) =====\n", deviceId);
-  if (dhtValid) {
+  if (bmeValid) {
     Serial.printf("Suhu       : %.1f C\n", temp);
     Serial.printf("Kelembapan : %.1f %%\n", hum);
   } else {
-    Serial.println("DHT11      : Error");
+    Serial.println("BME280     : Error");
   }
-  Serial.printf("MQ-2       : %d\n", gas);
-  Serial.printf("CZN-15E    : %d (%s)\n", sndVal, snd ? "Terdeteksi" : "Normal");
-  Serial.printf("LDR        : %d\n", ldr);
+  Serial.printf("MQ-135     : %d\n", gas);
+  Serial.printf("Suara      : %d ADC / %.1f dB (%s)\n", sndVal, sndDb, snd ? "Terdeteksi" : "Normal");
+  Serial.printf("Cahaya     : %d\n", ldr);
   Serial.printf("Motor 1/2  : %d / %d\n", pwm1, pwm2);
   Serial.printf("Relay 1/2  : %s / %s\n", rel1 ? "ON" : "OFF", rel2 ? "ON" : "OFF");
   Serial.printf("Mode %s | WiFi %s | Zenoh %s\n", manualMode ? "MANUAL" : "AUTO",
@@ -404,7 +431,9 @@ void setup() {
   loadIdentity();
   printIdentity();
 
-  dht.begin();
+  Wire.begin(21, 22);
+  bmeReady = bme.begin(0x76) || bme.begin(0x77);
+  if (!bmeReady) Serial.println("BME280 tidak ditemukan! (cek I2C 0x76/0x77)");
 
   digitalWrite(RELAY1_PIN, RELAY_OFF); pinMode(RELAY1_PIN, OUTPUT);   // set level dulu -> relay tidak "klik" saat boot
   digitalWrite(RELAY2_PIN, RELAY_OFF); pinMode(RELAY2_PIN, OUTPUT);
@@ -412,11 +441,10 @@ void setup() {
   pinMode(MOTOR2_PWM, OUTPUT);
 
   analogReadResolution(12);
-  analogSetPinAttenuation(MQ2_PIN, ADC_11db);
+  analogSetPinAttenuation(MQ135_PIN, ADC_11db);
   analogSetPinAttenuation(LDR_PIN, ADC_11db);
-  analogSetPinAttenuation(CZN_PIN, ADC_11db);
+  analogSetPinAttenuation(MAX4466_PIN, ADC_11db);
 
-  Wire.begin(21, 22);
   oledOk = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS);
   if (!oledOk) Serial.println("OLED tidak ditemukan! (lanjut tanpa OLED)");
   else {
@@ -454,12 +482,17 @@ void loop() {
   last = millis();
 
   // --- sensor
-  float t = dht.readTemperature(), h = dht.readHumidity();
-  if (!isnan(t) && !isnan(h)) { temp = t; hum = h; dhtFail = 0; dhtValid = true; }
-  else if (++dhtFail >= 3) dhtValid = false;      // toleransi 2x gagal baca berturut-turut
-  gas = readAvg(MQ2_PIN);
+  float t = NAN, h = NAN;
+  if (bmeReady) {
+    t = bme.readTemperature();
+    h = bme.readHumidity();
+  }
+  if (!isnan(t) && !isnan(h)) { temp = t; hum = h; bmeFail = 0; bmeValid = true; }
+  else if (++bmeFail >= 3) bmeValid = false;      // toleransi 2x gagal baca berturut-turut
+  gas = readAvg(MQ135_PIN);
   ldr = readAvg(LDR_PIN);
-  sndVal = readAvg(CZN_PIN);
+  sndVal = readMax4466PeakToPeak(MAX4466_PIN);
+  sndDb = max4466ToDb(sndVal);
   snd = sndVal > cfg.snd ? 1 : 0;
 
   controlStep();

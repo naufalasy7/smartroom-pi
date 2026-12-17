@@ -49,7 +49,7 @@ def on_data_sample(sample):
         r1 = data.get("r1", 0)
         r2 = data.get("r2", 0)
         print(f"[{ts}] [TELEMETRI] {topic} -> Device: {dev} | Mode: {mode.upper()} | "
-              f"Suhu: {t}°C Lembap: {h}% Gas: {gas} LDR: {ldr} Suara: {snd_val}({'YA' if snd else 'TDK'}) | "
+              f"Suhu: {t}°C Lembap: {h}% Gas: {gas} Cahaya: {ldr} Suara: {snd_val}({'YA' if snd else 'TDK'}) | "
               f"Motor: ({m1}, {m2}) Relay: ({r1}, {r2})", flush=True)
     except Exception as e:
         print(f"[{ts}] [TELEMETRI RAW] {topic}: {_payload_bytes(sample)} ({e})", flush=True)

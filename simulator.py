@@ -196,6 +196,7 @@ class Simulator:
         if self.mode == "manual":
             outputs = dict(self.manual)
 
+        snd_db = round(20 * math.log10(max(1, int(self.snd_val))), 1)
         return {
             "device_id": self.device_id,
             "token": self.device_key,
@@ -207,6 +208,7 @@ class Simulator:
             "ldr": int(self.ldr),
             "snd": self.snd,
             "snd_val": int(self.snd_val),
+            "snd_db": max(0.0, min(120.0, snd_db)),
             "m1": int(outputs["m1"]),
             "m2": int(outputs["m2"]),
             "r1": int(bool(outputs["r1"])),

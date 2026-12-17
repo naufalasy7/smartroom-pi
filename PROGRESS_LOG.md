@@ -1,6 +1,6 @@
 # DOKUMENTASI PROSES & LOG PROGRES SISTEM (CHECKPOINT STABIL)
 **Smart Room Comfort Mapping — Raspberry Pi & ESP32 (Multi-Perangkat & Komunikasi 2-Arah)**  
-*Terakhir Diperbarui: 27 November 2026*
+*Terakhir Diperbarui: 17 Desember 2026*
 
 ---
 
@@ -475,3 +475,70 @@ Jika Anda adalah agen AI atau developer yang melanjutkan pengembangan proyek ini
 - **Frontend (`frontend/index.html`, `frontend/style.css`, `frontend/app.js`)**:
   - Formula bar (`fx`) kini mendukung edit langsung untuk sel yang bersifat editable (`Enter` atau tombol **💾 Simpan Sel**).
   - Menambahkan tombol **✏️** pada kolom nomor baris, tombol **✏️ Edit Baris** di formula bar, serta klik ganda sel untuk membuka modal **Edit Baris Database** (`#sheetEditModal`) lengkap dengan dropdown pilihan (`mode`, `relay1`, `relay2`, `sound`, `dht_ok`, `enabled`) dan editor JSON untuk `device_settings`.
+
+---
+
+## 18. Perbaikan Error "Unexpected token 'T'" Saat Daftar Perangkat dari Vercel (16 Desember 2026)
+- **Gejala**: Form **Daftarkan Perangkat Baru** gagal dengan toast `Gagal mendaftarkan: Unexpected token 'T' ...`.
+- **Akar masalah**: Dashboard dibuka dari hosting statis Vercel tanpa URL backend (`st.apiBase` kosong), sehingga `POST /api/devices` dikirim ke domain Vercel. Vercel membalas teks biasa `The page could not be found` (HTTP 404), lalu `resp.json()` gagal di-parse dan memunculkan `Unexpected token 'T'`.
+- **Frontend (`frontend/app.js`)**:
+  - Menambahkan helper `readJsonResponse()` yang membaca body sebagai teks, mem-parse JSON dengan aman, dan menampilkan pesan jelas (`Respons server bukan JSON (HTTP 404) ...`) beserta petunjuk mengatur URL backend.
+  - Form pairing kini mendeteksi `isExternalStaticHost() && !st.apiBase`, menampilkan toast, dan langsung membuka modal **🌐 Server Backend** sebelum mengirim request.
+  - Tombol hapus perangkat juga memakai helper yang sama agar pesan error konsisten.
+  - Versi aset `app.js` di `index.html` dinaikkan ke `v=3.4` agar browser tidak memakai cache lama.
+- **Dokumentasi (`README.md`)**: Menambahkan troubleshooting `Unexpected token 'T'` pada bagian Deploy Frontend ke Vercel & Cloudflare Tunnel.
+- **Verifikasi**: `curl -X POST https://smartroom-pi.vercel.app/api/devices` mereproduksi body `The page could not be found`; `curl -X POST http://127.0.0.1:8080/api/devices` dan lewat tunnel aktif tetap `201 Created`.
+
+---
+
+## 19. Fitur Edit Ruangan & Sinkronisasi Otomatis Vercel (16 Desember 2026)
+- **Latar belakang**: Kartu perangkat hanya memiliki tombol Pantau Detail, Kontrol, Token, dan Hapus. Belum ada tombol untuk mengubah nama ruangan/lokasi/status. Dashboard Vercel juga masih memerlukan pengisian URL backend manual per browser.
+- **Backend (`backend/main.py`)**:
+  - `PATCH /api/devices/{device_id}` diperketat: validasi nama (maks. 80 karakter), lokasi (maks. 120), token minimal 8 karakter, dan pencatatan event `ruangan` berisi perubahan yang dilakukan.
+  - Setiap perubahan tetap di-broadcast sebagai pesan WebSocket `device` sehingga semua dashboard (lokal, Vercel, HP) langsung sinkron.
+  - Ditambahkan `GET /api/config` untuk auto-discovery URL publik backend. Nilai diambil dari `PUBLIC_API_BASE` di `config.env`, lalu fallback ke `logs/tunnel_url.txt` yang ditulis `run.sh tunnel start`.
+- **Frontend (`frontend/index.html`, `frontend/style.css`, `frontend/app.js`)**:
+  - Ditambahkan tombol **✏️ Edit** di header (perangkat terpilih), setiap kartu perangkat, dan tabel Perangkat.
+  - Modal **Edit Ruangan / Perangkat** (`#roomModal`) berisi nama ruangan, lokasi, dan status aktif; menyimpan lewat `PATCH /api/devices/{id}` dengan indikator "Menyimpan…" dan toast hasil.
+  - Ditambahkan `frontend/backend-config.js` sebagai fallback URL backend statis.
+  - Frontend di Vercel kini memanggil `/api/config` saat start; jika environment `SMARTROOM_API_BASE` diisi, URL backend langsung dipakai tanpa perlu klik modal. Modal Server Backend menampilkan sumber URL (environment Vercel, file config, localStorage, manual, atau origin).
+  - Daftar perangkat di-refresh periodik (15 detik) dan saat tab kembali aktif sebagai fallback jika WebSocket terputus.
+  - Versi aset dinaikkan ke `style.css?v=3.4` dan `app.js?v=3.5`.
+- **Vercel (`api/config.js`, `vercel.json`)**:
+  - Ditambahkan serverless function `api/config.js` yang membaca `SMARTROOM_API_BASE` (atau `SMARTROOM_BACKEND_URL`) dan mengembalikan JSON `{backend, configured, source}` dengan `Cache-Control: no-store`.
+- **CLI (`run.sh`, `config.env`)**:
+  - `./run.sh tunnel env` mencetak `SMARTROOM_API_BASE=https://...` siap ditempel di environment Vercel.
+  - `PUBLIC_API_BASE` ditambahkan ke `config.env` (opsional, untuk URL publik tetap).
+- **Verifikasi**:
+  - `bash -n run.sh`, `python -m compileall backend`, `node --check frontend/app.js`, dan `node --check api/config.js` lolos.
+  - Uji manual: edit ruangan dari kartu perangkat → nama di selector header, `deviceMeta`, tabel Perangkat, dan tabel `devices` ikut berubah; dashboard lain menerima pesan `device` dan ikut memperbarui tanpa reload.
+
+---
+
+## 20. Perbaikan Sensor Suara MAX4466, Kolom ADC/dB Database, & OLED I2C (17 Desember 2026)
+- **Latar belakang**: Sensor suara memakai MAX4466, tetapi label Database masih menyebut CZN-15E. Kolom `sound_value` dan `sound_db` di Mode Sheet kosong (`–`) karena firmware lama hanya mengirim flag `snd` 0/1 tanpa nilai ADC mentah, sementara OLED ESP menampilkan angka.
+- **Backend (`backend/main.py`, `config.env`, `database/schema.sql`)**:
+  - Label pemetaan payload dan Mode Sheet memakai **MAX4466**; `sound_db` ditambahkan ke referensi `database/schema.sql`.
+  - Parser payload menerima alias nilai ADC (`snd_val`, `sound_value`, `max4466`, `snd_adc`, `sound_adc`, `adc_sound`, `mic`) dan `snd_db`/`sound_db`/`db`; jika `snd_db` tidak dikirim, backend menghitung `20·log10(sound_value) + SOUND_DB_OFFSET` dan menyimpannya ke `readings.sound_db`.
+  - `SOUND_DB_OFFSET=0` ditambahkan di `config.env` untuk kalibrasi relatif.
+- **Firmware (`firmware/src/main.cpp`, `firmware/src/config.h`)**:
+  - Menambahkan perhitungan `sndDb` dari ADC peak-to-peak MAX4466 (rumus sama dengan backend) dan mengirim `snd_val` + `snd_db` di payload Zenoh.
+  - OLED I2C kini menampilkan angka ADC + level dB MAX4466 beserta status (`ADA`/`OK`); Serial Monitor menampilkan ADC + dB.
+  - `SOUND_DB_OFFSET` dapat diatur di `config.h`.
+- **Frontend (`frontend/app.js`, `frontend/index.html`)**:
+  - Komentar/rumus fallback dB diperbarui ke MAX4466, snippet payload menyertakan `snd_db`, dan versi aset dinaikkan ke `app.js?v=4.0`.
+- **Catatan data lama**: baris lama yang hanya memiliki flag `snd` tanpa `sound_value` tidak dapat direkonstruksi nilai ADC/dB-nya; data baru dari firmware yang sudah di-flash akan otomatis terisi angka ADC dan dB di tabel `readings`.
+
+---
+
+## 21. Penyesuaian Nama Sensor (BME280, MAX4466, MQ-135) & Label Parameter (17 Desember 2026)
+- **Latar belakang**: Perangkat keras sensor diganti menjadi **BME280** (suhu/kelembapan), **MAX4466** (suara), dan **MQ-135** (gas). Label parameter "Cahaya LDR (ADC)" dan "Sensor Suara (ADC)" disederhanakan menjadi **Cahaya** dan **Suara**.
+- **Firmware (`firmware/src/main.cpp`, `firmware/platformio.ini`)**:
+  - Driver DHT diganti library **Adafruit BME280** via I2C bersama OLED (SDA 21 / SCL 22, alamat `0x76`/`0x77`); status validitas memakai `bmeValid`/`bmeFail`.
+  - Pin/konstanta gas menjadi `MQ135_PIN` dan `MQ135_WARMUP_MS`; OLED & Serial Monitor menampilkan **BME280**, **MQ-135**, dan **Cahaya**.
+- **Backend (`backend/main.py`)**:
+  - Pemetaan payload: suhu/kelembapan memakai **BME280**, gas **ADC MQ-135**, `ldr` → **Cahaya**, `snd_val` → **Suara**.
+  - Label Mode Sheet, header CSV, dan event aktuator diperbarui ke **Status BME280**, **Gas MQ-135**, **Cahaya**, **Suara**, **Relay 1**, dan **Relay 2**. Nama kolom database (`dht_ok`, `light`, `sound_value`, `sound_db`) tetap untuk kompatibilitas data lama.
+- **Frontend (`frontend/index.html`, `frontend/app.js`)**:
+  - Tile/grafik/kartu perangkat memakai **Gas (MQ-135)**, **Cahaya**, dan **Suara**; header tabel **LDR** → **Cahaya**; versi aset `app.js?v=4.3`.
+- **Tooling (`rundatabase.sh`, `README.md`)**: Kolom monitor database `ldr` → `cahaya`; dokumentasi skema disesuaikan.

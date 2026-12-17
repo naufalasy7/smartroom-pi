@@ -23,6 +23,8 @@ browser/HP ---> http://IP-RASPI:8080 ---> pilih perangkat di header <--------+
 - **Database per perangkat**: tabel `devices`, `readings.device_id`, `events.device_id`, `device_settings`.
 - **Topik Zenoh per alat**: `smartroom/<device_id>/data` dan `smartroom/<device_id>/cmd`.
 - **Website**: selector perangkat di header; grafik, tabel, event, export CSV, dan kontrol mengikuti perangkat yang dipilih.
+- **Edit ruangan**: tombol **✏️ Edit** pada kartu perangkat / tabel / header untuk mengubah nama ruangan, lokasi, dan status aktif. Perubahan langsung disimpan ke PostgreSQL dan disinkronkan ke semua dashboard (lokal & Vercel) lewat WebSocket.
+- **Vercel auto-connect**: frontend statis di Vercel menemukan backend Raspberry Pi otomatis dari environment variable `SMARTROOM_API_BASE` (`/api/config`), sehingga dashboard Vercel dan Raspberry Pi memakai data yang sama.
 - **Simulator multi-alat**: `./run.sh simulate-all` menjalankan beberapa alat palsu sekaligus.
 - **Kompatibel dengan data lama**: data tanpa `device_id` otomatis masuk ke `DEVICE_ID` default (`smartroom-01`).
 
@@ -331,12 +333,14 @@ Menyimpan data sensor. Kolom baru:
 | `device_id` | `TEXT` | ID alat. Index: `(device_id, ts DESC)`. |
 | `ts` | `TIMESTAMPTZ` | Waktu data. |
 | `temperature`, `humidity` | `REAL` | Suhu (°C), kelembapan (%). |
-| `gas`, `light` | `INT` | ADC MQ-2, ADC LDR. |
-| `sound` | `BOOLEAN` | Suara terdeteksi. |
+| `gas`, `light` | `INT` | ADC MQ-135, Cahaya (0–4095). |
+| `sound` | `BOOLEAN` | Suara terdeteksi (sensor suara, ambang batas). |
+| `sound_value` | `INT` | Suara peak-to-peak MAX4466 (0–4095). |
+| `sound_db` | `REAL` | Level suara relatif: `20·log10(sound_value) + SOUND_DB_OFFSET`. |
 | `motor1`, `motor2` | `SMALLINT` | PWM kipas. |
 | `relay1`, `relay2` | `BOOLEAN` | Status relay. |
 | `mode` | `TEXT` | `auto` / `manual`. |
-| `dht_ok` | `BOOLEAN` | Status sensor DHT. |
+| `dht_ok` | `BOOLEAN` | Status sensor BME280 (nama kolom legacy). |
 | `comfort` | `SMALLINT` | Skor kenyamanan 0–100. |
 
 ### `events`
@@ -403,12 +407,14 @@ Contoh payload data:
   "gas": 509,
   "ldr": 459,
   "snd": 0,
+  "snd_val": 420,
+  "snd_db": 52.5,
   "m1": 0,
   "m2": 0,
   "r1": 0,
   "r2": 1,
   "mode": "auto",
-  "cfg": {"temp": 30.0, "hum": 75.0, "gas": 1800, "ldr": 1500, "sp1": 180, "sp2": 180},
+  "cfg": {"temp": 30.0, "hum": 75.0, "gas": 1800, "ldr": 1500, "snd": 1800, "sp1": 180, "sp2": 180},
   "up": 652,
   "rssi": -63
 }
@@ -437,11 +443,12 @@ Semua endpoint data menerima query `device_id`. Kalau tidak diisi, dipakai `DEVI
 
 | Method | Endpoint | Keterangan |
 |---|---|---|
+| `GET` | `/api/config` | Auto-discovery backend untuk frontend Vercel (URL publik dari `PUBLIC_API_BASE` / `logs/tunnel_url.txt`). |
 | `GET` | `/api/status?device_id=` | Status online, Zenoh, topik, jumlah alat online. |
 | `GET` | `/api/devices` | Daftar semua alat + status + data terakhir. |
 | `GET` | `/api/devices/{device_id}` | Detail satu alat. |
 | `POST` | `/api/devices` | Daftarkan alat baru. Body: `{"device_id":"smartroom-04","name":"Garasi","location":"Lantai 1","key":"opsional"}`. Mengembalikan `device_key`. |
-| `PATCH` | `/api/devices/{device_id}` | Ubah `name`, `location`, `enabled`, atau `new_key`. |
+| `PATCH` | `/api/devices/{device_id}` | Edit ruangan/perangkat: `name`, `location`, `enabled`, atau `new_key`. Perubahan di-broadcast ke semua dashboard. |
 | `DELETE` | `/api/devices/{device_id}` | Nonaktifkan alat (`enabled=false`). |
 | `GET` | `/api/latest?device_id=` | Data terakhir satu alat. |
 | `GET` | `/api/history?minutes=60&device_id=` | Riwayat teragregasi untuk grafik. |
@@ -473,6 +480,7 @@ curl -s -X POST 'http://127.0.0.1:8080/api/cmd?device_id=smartroom-02' \
 - Semua grafik, tile sensor, aktuator, tabel riwayat, event, dan export CSV mengikuti perangkat yang dipilih.
 - Tombol kontrol mengirim perintah ke `device_id` yang sedang dipilih.
 - `deviceMeta` di kartu kenyamanan menampilkan `device_id · lokasi`.
+- **✏️ Edit ruangan** tersedia di header (perangkat terpilih), kartu perangkat, dan tabel Perangkat. Modal edit mengubah nama ruangan, lokasi, dan status aktif; hasilnya langsung terlihat di dashboard lain (lokal/Vercel) karena backend mengirim pesan WebSocket `device` dan `event`.
 - Kalau alat baru mendaftar saat halaman terbuka, selector otomatis diperbarui lewat pesan WebSocket `device`.
 - Tab **Database** menampilkan isi tabel PostgreSQL, topik Zenoh, pemetaan payload ESP32 → database, dan snippet `config.h` per perangkat dengan auto-refresh.
 - Tombol **📊 Tampilkan Data Lengkap** (dan **📊 Lihat Semua Riwayat (Mode Sheet)** atau klik baris tabel) membuka tampilan spreadsheet bergaya Google Sheets / Excel untuk seluruh riwayat `readings`, `events`, `devices`, dan `device_settings` lengkap dengan huruf kolom (`A`, `B`, `C`, ...), nomor baris sticky, formula bar (`fx`) + salin sel, **edit sel langsung via formula bar (`Enter` / 💾 Simpan Sel) maupun edit satu baris penuh via tombol `✏️` / klik ganda sel**, navigasi panah keyboard, sort multi-kolom, filter perangkat & rentang tanggal, pencarian instan, paginasi hingga 2.000 baris/halaman, dan ekspor CSV penuh.
@@ -652,16 +660,41 @@ Jalankan quick tunnel Cloudflare menuju port backend (`8080`):
 ./run.sh tunnel start    # nyalakan cloudflared (URL dicatat di logs/tunnel_url.txt)
 ./run.sh tunnel status   # cek PID dan URL publik aktif
 ./run.sh tunnel url      # cetak URL https://*.trycloudflare.com aktif
+./run.sh tunnel env      # cetak SMARTROOM_API_BASE=https://... untuk Vercel
 ./run.sh tunnel stop     # hentikan tunnel smartroom-pi (tidak mengganggu service lain)
 ```
 
-### B. Deploy Frontend ke Vercel
+### B. Deploy Frontend ke Vercel + Auto-Connect
 
-Root repositori sudah menyertakan `vercel.json` (`outputDirectory: "frontend"`).
+Root repositori sudah menyertakan:
 
-1. Import repo `naufalasy7/smartroom-pi` di [vercel.com](https://vercel.com) dan klik **Deploy** (tanpa perlu build command).
-2. Setelah situs Vercel terbuka, klik tombol **🌐 Server Backend** di kanan atas header (atau buka langsung dengan query `?api=https://xxxx.trycloudflare.com`).
-3. Masukkan URL publik Cloudflare Tunnel dari `./run.sh tunnel url`, lalu klik **Uji & Simpan** (backend FastAPI sudah mengaktifkan `CORSMiddleware` untuk akses lintas domain dan WebSocket `wss://`).
+- `vercel.json` (`outputDirectory: "frontend"`) untuk website statis.
+- `api/config.js` (serverless function) untuk memberi tahu frontend URL backend Raspberry Pi.
+- `frontend/backend-config.js` sebagai fallback konfigurasi statis (opsional).
+
+Langkah deploy:
+
+1. Import repo `naufalasy7/smartroom-pi` di [vercel.com](https://vercel.com) dan klik **Deploy** (tanpa build command).
+2. Di **Project → Settings → Environment Variables**, tambahkan:
+   ```text
+   SMARTROOM_API_BASE=https://xxxx.trycloudflare.com
+   ```
+   Gunakan hasil `./run.sh tunnel env` (atau `./run.sh tunnel url`). Jika memakai Tailscale Funnel / domain tetap, isi URL tetap tersebut.
+3. Klik **Redeploy** agar serverless function membaca environment variable baru.
+4. Buka situs Vercel. Frontend otomatis memanggil `/api/config`, menemukan backend Raspberry Pi, lalu membuka `wss://`/`/api/*` ke server yang sama. Tombol **🌐 Server Backend** menampilkan sumber URL (environment Vercel, browser, atau manual).
+
+Dengan cara ini dashboard Vercel, dashboard lokal Raspberry Pi, dan HP/tablet memakai **satu backend dan satu PostgreSQL**. Edit ruangan/perangkat dari mana pun langsung tersinkron lewat WebSocket.
+
+Alternatif tanpa environment variable:
+
+- Isi `window.SMARTROOM_API_BASE = "https://xxxx.trycloudflare.com"` di `frontend/backend-config.js`, lalu deploy ulang; atau
+- Buka `https://<situs-vercel>/?api=https://xxxx.trycloudflare.com` (tersimpan di `localStorage` browser tersebut); atau
+- Klik **🌐 Server Backend**, masukkan URL tunnel, lalu **Uji & Simpan**.
+
+> **Penting untuk quick tunnel**: URL `trycloudflare.com` berubah setiap `./run.sh tunnel restart`. Setelah restart, perbarui `SMARTROOM_API_BASE` di Vercel lalu Redeploy (atau isi URL baru lewat modal Server Backend). Untuk URL permanen, gunakan Cloudflare Named Tunnel atau Tailscale Funnel.
+
+> **Troubleshooting `Unexpected token 'T'` saat mendaftarkan perangkat**  
+> Pesan ini muncul jika halaman dibuka dari Vercel tetapi URL backend belum diatur. `POST /api/devices` lalu dikirim ke Vercel dan dibalas teks `The page could not be found` (bukan JSON). Klik **🌐 Server Backend** dan isi URL `./run.sh tunnel url`, atau buka `https://<situs-vercel>/?api=https://xxxx.trycloudflare.com`, atau set `SMARTROOM_API_BASE` seperti di atas.
 
 ---
 
@@ -670,11 +703,13 @@ Root repositori sudah menyertakan `vercel.json` (`outputDirectory: "frontend"`).
 ```
 run.sh                  launcher service + simulator + pairing + cloudflared tunnel CLI
 vercel.json             konfigurasi static deploy frontend ke Vercel
+api/config.js           serverless Vercel: auto-discovery URL backend (SMARTROOM_API_BASE)
 config.env              konfigurasi lengkap (multi-perangkat)
 requirements.txt        dependensi Python
 simulator.py            simulator ESP32 multi-perangkat
 backend/main.py         Zenoh ↔ PostgreSQL ↔ REST/WebSocket, pairing, multi-device
 frontend/               website (Chart.js & font dibundel, jalan offline maupun Vercel)
+frontend/backend-config.js  fallback URL backend statis untuk Vercel (opsional)
 firmware/               PlatformIO ESP32 (zenoh-pico)
 zenoh/router.json5      konfigurasi Zenoh router
 logs/                   log runtime (termasuk tunnel.log & tunnel_url.txt)

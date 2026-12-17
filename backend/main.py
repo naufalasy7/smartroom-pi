@@ -19,6 +19,7 @@ import hmac
 import io
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -58,6 +59,12 @@ DEFAULT_DEVICE_ID = env("DEVICE_ID", "smartroom-01").strip().lower()
 DEFAULT_DEVICE_NAME = env("DEVICE_NAME", "Ruang Utama")
 DEFAULT_DEVICE_LOCATION = env("DEVICE_LOCATION", "")
 
+# URL publik backend (mis. Cloudflare Tunnel / Tailscale Funnel). Dipakai oleh
+# endpoint /api/config agar dashboard yang di-host di Vercel bisa menemukan
+# backend Raspberry Pi tanpa mengisi URL manual. Kosong = pakai tunnel_url.txt
+# yang ditulis otomatis oleh "./run.sh tunnel start".
+PUBLIC_API_BASE = env("PUBLIC_API_BASE", "").strip().rstrip("/")
+
 DEVICE_KEY = env("DEVICE_KEY", "")
 PAIRING_KEY = env("PAIRING_KEY", DEVICE_KEY)
 ALLOW_AUTO_REGISTER = _bool("ALLOW_AUTO_REGISTER", True)
@@ -81,12 +88,14 @@ PAYLOAD_FIELDS = [
      "keterangan": "ID unik alat (huruf kecil, angka, tanda hubung)"},
     {"esp": "key / token", "tipe": "string", "db": "devices.auth_token (hash: pairing_hash)",
      "keterangan": "Auth Token unik perangkat, divalidasi saat data masuk"},
-    {"esp": "t", "tipe": "float", "db": "readings.temperature", "keterangan": "Suhu °C (DHT)"},
-    {"esp": "h", "tipe": "float", "db": "readings.humidity", "keterangan": "Kelembapan % (DHT)"},
-    {"esp": "gas", "tipe": "int", "db": "readings.gas", "keterangan": "ADC MQ-2 (0-4095)"},
-    {"esp": "ldr", "tipe": "int", "db": "readings.light", "keterangan": "ADC LDR (0-4095)"},
-    {"esp": "snd", "tipe": "0/1", "db": "readings.sound", "keterangan": "Status deteksi suara CZN-15E (ambang batas)"},
-    {"esp": "snd_val", "tipe": "int", "db": "readings.sound_value", "keterangan": "Nilai ADC sensor suara CZN-15E (0-4095)"},
+    {"esp": "t", "tipe": "float", "db": "readings.temperature", "keterangan": "Suhu °C (BME280)"},
+    {"esp": "h", "tipe": "float", "db": "readings.humidity", "keterangan": "Kelembapan % (BME280)"},
+    {"esp": "gas", "tipe": "int", "db": "readings.gas", "keterangan": "ADC MQ-135 (0-4095)"},
+    {"esp": "ldr", "tipe": "int", "db": "readings.light", "keterangan": "Cahaya (0-4095)"},
+    {"esp": "snd", "tipe": "0/1", "db": "readings.sound", "keterangan": "Status deteksi suara (ambang batas)"},
+    {"esp": "snd_val", "tipe": "int", "db": "readings.sound_value", "keterangan": "Suara (0-4095)"},
+    {"esp": "snd_db (opsional)", "tipe": "float (dB)", "db": "readings.sound_db",
+     "keterangan": "Level suara relatif sensor suara: 20·log10(snd_val)+SOUND_DB_OFFSET; dihitung backend bila tidak dikirim"},
     {"esp": "m1", "tipe": "0-255", "db": "readings.motor1", "keterangan": "PWM kipas suhu"},
     {"esp": "m2", "tipe": "0-255", "db": "readings.motor2", "keterangan": "PWM kipas kelembapan"},
     {"esp": "r1", "tipe": "0/1", "db": "readings.relay1", "keterangan": "Relay ventilasi gas"},
@@ -102,9 +111,27 @@ ZENOH_ENDPOINT = f"tcp/127.0.0.1:{env('ZENOH_PORT', '7447')}"
 STORE_INTERVAL = float(env("STORE_INTERVAL", "2"))
 RETENTION_DAYS = int(env("RETENTION_DAYS", "30"))
 OFFLINE_AFTER = 8.0  # detik tanpa data -> alat dianggap offline
+# Kalibrasi level suara (sensor suara analog tidak tersertifikasi SPL). Nilai dB dihitung
+# dari ADC: dB = 20 * log10(ADC) + SOUND_DB_OFFSET. Ubah offset jika hasil
+# pengukuran lapangan perlu digeser agar mendekati sound level meter.
+SOUND_DB_OFFSET = float(env("SOUND_DB_OFFSET", "0") or 0)
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
 
 DEVICE_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
+
+
+def public_api_base() -> str:
+    """URL publik backend untuk auto-konfigurasi dashboard (Vercel/tunnel)."""
+    if PUBLIC_API_BASE:
+        return PUBLIC_API_BASE
+    try:
+        tunnel_file = FRONTEND.parent / "logs" / "tunnel_url.txt"
+        url = tunnel_file.read_text(encoding="utf-8").strip().rstrip("/")
+        if url.startswith(("http://", "https://")):
+            return url
+    except Exception:
+        pass
+    return ""
 
 
 def valid_device_id(value: str) -> bool:
@@ -149,11 +176,17 @@ CREATE TABLE IF NOT EXISTS readings (
   device_id TEXT NOT NULL DEFAULT '{DEFAULT_DEVICE_ID}',
   ts TIMESTAMPTZ NOT NULL DEFAULT now(),
   temperature REAL, humidity REAL, gas INT, light INT, sound BOOLEAN, sound_value INT,
+  sound_db REAL,
   motor1 SMALLINT, motor2 SMALLINT, relay1 BOOLEAN, relay2 BOOLEAN,
   mode TEXT, dht_ok BOOLEAN, comfort SMALLINT
 );
 ALTER TABLE readings ADD COLUMN IF NOT EXISTS device_id TEXT;
 ALTER TABLE readings ADD COLUMN IF NOT EXISTS sound_value INT;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS sound_db REAL;
+UPDATE readings
+   SET sound_db = round(greatest(0, least(120,
+        20 * log(greatest(sound_value, 1)::double precision) + {SOUND_DB_OFFSET}))::numeric, 1)
+ WHERE sound_db IS NULL AND sound_value IS NOT NULL;
 UPDATE readings SET device_id = '{DEFAULT_DEVICE_ID}' WHERE device_id IS NULL;
 ALTER TABLE readings ALTER COLUMN device_id SET DEFAULT '{DEFAULT_DEVICE_ID}';
 CREATE INDEX IF NOT EXISTS readings_ts_idx ON readings (ts DESC);
@@ -190,6 +223,24 @@ def _dist(v, lo, hi):
 
 def _clamp(v, lo=0, hi=100):
     return max(lo, min(hi, v))
+
+
+def adc_to_db(adc: Optional[float]) -> Optional[float]:
+    """Estimasi level suara relatif (dB) dari ADC sensor suara.
+
+    Modul sensor suara analog bukan mikrofon SPL terkalibrasi.
+    Rumus 20*log10(ADC) + offset memberi angka dB yang bergerak proporsional
+    terhadap intensitas suara. Untuk nilai SPL absolut, kalibrasi offset dengan
+    sound level meter (isi SOUND_DB_OFFSET di config.env).
+    """
+    if adc is None:
+        return None
+    try:
+        v = max(1.0, min(4095.0, float(adc)))
+    except (TypeError, ValueError):
+        return None
+    db = 20.0 * math.log10(v) + SOUND_DB_OFFSET
+    return round(max(0.0, min(120.0, db)), 1)
 
 
 def comfort(r):
@@ -363,22 +414,30 @@ async def detect_events(device_id: str, prev, rec):
     checks = [
         ((rec["motor1"] or 0) > 0, (prev["motor1"] or 0) > 0, "Kipas suhu", t),
         ((rec["motor2"] or 0) > 0, (prev["motor2"] or 0) > 0, "Kipas kelembapan", h),
-        (rec["relay1"], prev["relay1"], "Ventilasi gas", f" (MQ-2 {rec['gas']})"),
-        (rec["relay2"], prev["relay2"], "Lampu", f" (LDR {rec['light']})"),
+        (rec["relay1"], prev["relay1"], "Ventilasi gas", f" (MQ-135 {rec['gas']})"),
+        (rec["relay2"], prev["relay2"], "Lampu", f" (Cahaya {rec['light']})"),
     ]
     for now, before, name, extra in checks:
         if now != before:
             await add_event(device_id, "aktuator", f"{name} {'menyala' if now else 'mati'}{extra}")
     if rec["sound"] and not prev["sound"]:
-        sv_note = f" (CZN-15E {rec['sound_value']})" if rec.get("sound_value") is not None else ""
+        sv_note = ""
+        if rec.get("sound_value") is not None:
+            sv_note = f" (sensor suara {rec['sound_value']} ADC"
+            if rec.get("sound_db") is not None:
+                sv_note += f" / {rec['sound_db']} dB"
+            sv_note += ")"
         await add_event(device_id, "sensor", f"Suara terdeteksi{sv_note}")
     if rec["mode"] != prev["mode"]:
         await add_event(device_id, "mode", f"Mode kontrol: {rec['mode']}")
 
 
 async def load_saved_cfg(device_id: str) -> dict:
-    row = await state.pool.fetchrow(
-        "SELECT value FROM device_settings WHERE device_id=$1 AND key='cfg'", device_id)
+    try:
+        row = await state.pool.fetchrow(
+            "SELECT value FROM device_settings WHERE device_id=$1 AND key='cfg'", device_id)
+    except asyncpg.UndefinedTableError:
+        return {}
     if not row:
         return {}
     try:
@@ -400,30 +459,63 @@ async def handle_data(device_id: str, d: dict, legacy: bool = False):
         ds.saved_cfg = await load_saved_cfg(device_id)
         ds.loaded_cfg = True
 
-    raw_snd = d.get("snd", 0)
-    raw_snd_val = d.get("snd_val")
-    if raw_snd_val is not None:
-        sound_value = int(raw_snd_val)
-    elif isinstance(raw_snd, (int, float)) and not isinstance(raw_snd, bool) and raw_snd > 1:
-        sound_value = int(raw_snd)
-    else:
-        sound_value = None
+    # Sensor suara: payload baru mengirim snd_val (ADC peak-to-peak) dan
+    # opsional snd_db. Firmware lama mungkin hanya mengirim flag snd 0/1.
+    raw_snd = d.get("snd") if "snd" in d else d.get("sound")
+    snd_is_adc = (
+        isinstance(raw_snd, (int, float)) and not isinstance(raw_snd, bool) and raw_snd > 1
+    )
+    raw_snd_val = None
+    for k in ("snd_val", "sound_value", "max4466", "snd_adc", "sound_adc", "adc_sound", "mic"):
+        v = d.get(k)
+        if v is not None and not isinstance(v, bool):
+            try:
+                raw_snd_val = float(v)
+                break
+            except (TypeError, ValueError):
+                pass
+    if raw_snd_val is None and snd_is_adc:
+        raw_snd_val = float(raw_snd)
+    sound_value = int(_clamp(raw_snd_val, 0, 4095)) if raw_snd_val is not None else None
+
+    raw_db = None
+    for k in ("snd_db", "sound_db", "db"):
+        v = d.get(k)
+        if v is not None and not isinstance(v, bool):
+            try:
+                raw_db = float(v)
+                break
+            except (TypeError, ValueError):
+                pass
+    sound_db = (
+        round(max(0.0, min(120.0, raw_db)), 1)
+        if raw_db is not None else adc_to_db(sound_value)
+    )
 
     cfg_map = d.get("cfg") if isinstance(d.get("cfg"), dict) else {}
     snd_thresh = int(cfg_map.get("snd", ds.saved_cfg.get("snd", 1800)) or 1800)
-    if raw_snd_val is not None:
-        sound_detected = bool(raw_snd)
+    if raw_snd is None or snd_is_adc:
+        has_snd_flag = False
+        snd_flag = False
+    elif isinstance(raw_snd, str):
+        has_snd_flag = True
+        snd_flag = raw_snd.strip().lower() in ("1", "true", "yes", "ya", "on")
+    else:
+        has_snd_flag = True
+        snd_flag = bool(raw_snd)
+    if has_snd_flag:
+        sound_detected = snd_flag
     elif sound_value is not None:
         sound_detected = sound_value > snd_thresh
     else:
-        sound_detected = bool(raw_snd)
+        sound_detected = False
 
     rec = {
         "device_id": device_id,
         "ts": now,
         "temperature": d.get("t"), "humidity": d.get("h"),
         "gas": d.get("gas"), "light": d.get("ldr"),
-        "sound": sound_detected, "sound_value": sound_value,
+        "sound": sound_detected, "sound_value": sound_value, "sound_db": sound_db,
         "motor1": int(d.get("m1", 0) or 0), "motor2": int(d.get("m2", 0) or 0),
         "relay1": bool(d.get("r1", 0)), "relay2": bool(d.get("r2", 0)),
         "mode": d.get("mode", "auto"), "dht_ok": d.get("t") is not None,
@@ -454,14 +546,48 @@ async def handle_data(device_id: str, d: dict, legacy: bool = False):
 
     if now - ds.last_store >= STORE_INTERVAL - 0.05:
         ds.last_store = now
+        reading_cols = [
+            "device_id", "temperature", "humidity", "gas", "light",
+            "sound", "sound_value", "sound_db", "motor1", "motor2",
+            "relay1", "relay2", "mode", "dht_ok", "comfort",
+        ]
+        reading_vals = {
+            "device_id": device_id,
+            "temperature": rec["temperature"],
+            "humidity": rec["humidity"],
+            "gas": rec["gas"],
+            "light": rec["light"],
+            "sound": rec["sound"],
+            "sound_value": rec["sound_value"],
+            "sound_db": rec["sound_db"],
+            "motor1": rec["motor1"],
+            "motor2": rec["motor2"],
+            "relay1": rec["relay1"],
+            "relay2": rec["relay2"],
+            "mode": rec["mode"],
+            "dht_ok": rec["dht_ok"],
+            "comfort": rec["comfort"],
+        }
         try:
+            ph = ", ".join(f"${i + 1}" for i in range(len(reading_cols)))
             await state.pool.execute(
-                """INSERT INTO readings(device_id,temperature,humidity,gas,light,sound,sound_value,
-                   motor1,motor2,relay1,relay2,mode,dht_ok,comfort)
-                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)""",
-                device_id, rec["temperature"], rec["humidity"], rec["gas"], rec["light"],
-                rec["sound"], rec["sound_value"], rec["motor1"], rec["motor2"], rec["relay1"],
-                rec["relay2"], rec["mode"], rec["dht_ok"], rec["comfort"])
+                f"INSERT INTO readings({', '.join(reading_cols)}) VALUES({ph})",
+                *[reading_vals[c] for c in reading_cols],
+            )
+        except asyncpg.UndefinedColumnError:
+            try:
+                existing_cols = set(await _table_column_names("readings"))
+                use_cols = [c for c in reading_cols if c in existing_cols]
+                if use_cols:
+                    ph = ", ".join(f"${i + 1}" for i in range(len(use_cols)))
+                    await state.pool.execute(
+                        f"INSERT INTO readings({', '.join(use_cols)}) VALUES({ph})",
+                        *[reading_vals[c] for c in use_cols],
+                    )
+            except Exception as e2:
+                log.warning("gagal simpan reading (dinamis): %s", e2)
+        except asyncpg.UndefinedTableError:
+            pass
         except Exception as e:
             log.warning("gagal simpan reading: %s", e)
 
@@ -554,13 +680,16 @@ async def watchdog():
 
 async def retention():
     while True:
-        try:
-            await state.pool.execute(
-                "DELETE FROM readings WHERE ts < now() - make_interval(days => $1)", RETENTION_DAYS)
-            await state.pool.execute(
-                "DELETE FROM events WHERE ts < now() - make_interval(days => $1)", RETENTION_DAYS)
-        except Exception as e:
-            log.warning("retention: %s", e)
+        if RETENTION_DAYS > 0:
+            try:
+                await state.pool.execute(
+                    "DELETE FROM readings WHERE ts < now() - make_interval(days => $1)", RETENTION_DAYS)
+                await state.pool.execute(
+                    "DELETE FROM events WHERE ts < now() - make_interval(days => $1)", RETENTION_DAYS)
+            except asyncpg.UndefinedTableError:
+                pass
+            except Exception as e:
+                log.warning("retention: %s", e)
         await asyncio.sleep(3600)
 
 
@@ -590,20 +719,42 @@ async def ensure_default_device():
         DEFAULT_DEVICE_ID, DEFAULT_DEVICE_NAME, DEFAULT_DEVICE_LOCATION or None, ph, tok)
 
 
+async def _readings_cols() -> set[str]:
+    return set(await _table_column_names("readings"))
+
+
+async def _fetch_latest_reading_row(device_id: str) -> Optional[dict]:
+    cols = await _readings_cols()
+    if not cols or "device_id" not in cols or "ts" not in cols:
+        return None
+    parts = ["extract(epoch FROM ts) AS ts"]
+    for cname in ("temperature", "humidity", "gas", "light", "sound", "sound_value",
+                  "sound_db", "motor1", "motor2", "relay1", "relay2", "mode", "dht_ok", "comfort"):
+        parts.append(cname if cname in cols else f"NULL AS {cname}")
+    row = await state.pool.fetchrow(
+        f"SELECT {', '.join(parts)} FROM readings WHERE device_id=$1 ORDER BY ts DESC LIMIT 1",
+        device_id,
+    )
+    return dict(row) if row else None
+
+
 async def device_summaries():
-    rows = await state.pool.fetch(
-        """SELECT device_id,name,location,enabled,last_seen,last_rssi,created_at,auth_token
-           FROM devices ORDER BY device_id""")
+    try:
+        rows = await state.pool.fetch(
+            """SELECT device_id,name,location,enabled,last_seen,last_rssi,created_at,auth_token
+               FROM devices ORDER BY device_id""")
+    except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+        return []
     out = []
     for r in rows:
         dev_id = r["device_id"]
         ds = state.devices.get(dev_id)
         latest_val = ds.latest if ds else None
         if not latest_val:
-            last_row = await state.pool.fetchrow(
-                """SELECT extract(epoch FROM ts) as ts, temperature, humidity, gas, light, sound, sound_value,
-                          motor1, motor2, relay1, relay2, mode, dht_ok, comfort
-                   FROM readings WHERE device_id=$1 ORDER BY ts DESC LIMIT 1""", dev_id)
+            try:
+                last_row = await _fetch_latest_reading_row(dev_id)
+            except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+                last_row = None
             if last_row:
                 latest_val = {
                     "device_id": dev_id,
@@ -614,6 +765,7 @@ async def device_summaries():
                     "light": last_row["light"],
                     "sound": bool(last_row["sound"]),
                     "sound_value": last_row["sound_value"],
+                    "sound_db": float(last_row["sound_db"]) if last_row["sound_db"] is not None else adc_to_db(last_row["sound_value"]),
                     "motor1": int(last_row["motor1"] or 0),
                     "motor2": int(last_row["motor2"] or 0),
                     "relay1": bool(last_row["relay1"]),
@@ -760,6 +912,30 @@ class DevicePatch(BaseModel):
     new_token: Optional[str] = None
 
 
+@app.get("/api/config")
+async def api_config():
+    """Auto-discovery backend untuk frontend statis (Vercel).
+
+    Frontend di Vercel memanggil /api/config milik Vercel (serverless function)
+    yang membaca environment variable SMARTROOM_API_BASE. Endpoint ini menjadi
+    fallback saat frontend dibuka langsung dari Raspberry Pi / tunnel.
+    """
+    backend = public_api_base()
+    return {
+        "app": "smartroom-pi",
+        "backend": backend,
+        "api_base": backend,
+        "configured": bool(backend),
+        "default_device": DEFAULT_DEVICE_ID,
+        "server_time": time.time(),
+        "features": {
+            "room_edit": True,
+            "websocket": True,
+            "multi_device": True,
+        },
+    }
+
+
 @app.get("/api/status")
 async def status(device_id: str = Query(DEFAULT_DEVICE_ID)):
     device_id = check_device_id(device_id)
@@ -816,16 +992,16 @@ async def network_info():
     return get_network_ips()
 
 
-@app.get("/api/db/overview")
-async def db_overview(limit: int = Query(15, ge=1, le=100)):
-    """Snapshot database untuk halaman Database (tabel, topik, payload, ESP)."""
-    db_info = await state.pool.fetchrow(
-        """SELECT current_database() AS name,
-                  current_setting('server_version') AS version,
-                  current_setting('TimeZone') AS timezone,
-                  pg_size_pretty(pg_database_size(current_database())) AS size,
-                  pg_database_size(current_database()) AS size_bytes""")
+CORE_TABLES = ("devices", "readings", "events", "device_settings", "settings")
+SHEET_MAX_ROWS = 50000
 
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+async def _list_public_tables() -> tuple[list[dict], int]:
+    """Ambil daftar seluruh tabel publik PostgreSQL beserta ukuran, kolom, dan jumlah baris."""
     table_rows = await state.pool.fetch(
         """SELECT c.relname AS name,
                   pg_total_relation_size(c.oid) AS size_bytes,
@@ -833,22 +1009,42 @@ async def db_overview(limit: int = Query(15, ge=1, le=100)):
            FROM pg_class c
            JOIN pg_namespace n ON n.oid = c.relnamespace
            WHERE n.nspname = 'public' AND c.relkind = 'r'
-           ORDER BY c.relname""")
+           ORDER BY c.relname"""
+    )
     column_rows = await state.pool.fetch(
-        """SELECT table_name, column_name, data_type
+        """SELECT table_name, column_name, data_type, is_nullable
            FROM information_schema.columns
            WHERE table_schema = 'public'
-           ORDER BY table_name, ordinal_position""")
-    columns_by_table: dict = {}
+           ORDER BY table_name, ordinal_position"""
+    )
+    pk_rows = await state.pool.fetch(
+        """SELECT c.relname AS table_name, a.attname AS column_name
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+           WHERE n.nspname = 'public' AND i.indisprimary"""
+    )
+    pk_by_table: dict[str, set[str]] = {}
+    for pk in pk_rows:
+        pk_by_table.setdefault(pk["table_name"], set()).add(pk["column_name"])
+
+    columns_by_table: dict[str, list[dict]] = {}
     for col in column_rows:
-        columns_by_table.setdefault(col["table_name"], []).append(
-            {"name": col["column_name"], "type": col["data_type"]})
+        tname = col["table_name"]
+        cname = col["column_name"]
+        columns_by_table.setdefault(tname, []).append({
+            "name": cname,
+            "type": col["data_type"],
+            "is_pk": cname in pk_by_table.get(tname, set()),
+            "nullable": col["is_nullable"] == "YES",
+        })
 
     tables = []
     total_rows = 0
     for t in table_rows:
         name = t["name"]
-        ident = '"' + name.replace('"', '""') + '"'
+        ident = _quote_ident(name)
         row_count = int(await state.pool.fetchval(f"SELECT count(*) FROM {ident}") or 0)
         total_rows += row_count
         tables.append({
@@ -857,77 +1053,172 @@ async def db_overview(limit: int = Query(15, ge=1, le=100)):
             "size": t["size"],
             "size_bytes": int(t["size_bytes"] or 0),
             "columns": columns_by_table.get(name, []),
+            "is_core": name in CORE_TABLES,
         })
+    return tables, total_rows
 
-    devices_list = await device_summaries()
-    reading_counts = {
-        r["device_id"]: int(r["n"])
-        for r in await state.pool.fetch(
-            "SELECT device_id, count(*) AS n FROM readings GROUP BY device_id")
-    }
-    event_counts = {
-        r["device_id"]: int(r["n"])
-        for r in await state.pool.fetch(
-            "SELECT device_id, count(*) AS n FROM events GROUP BY device_id")
-    }
+
+async def _ensure_public_table(table: str) -> str:
+    """Pastikan tabel ada di schema public dan kembalikan nama pastinya."""
+    name = (table or "").strip()
+    if not name:
+        raise HTTPException(400, "Nama tabel wajib diisi")
+    found = await state.pool.fetchval(
+        """SELECT c.relname
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = $1""",
+        name,
+    )
+    if not found:
+        raise HTTPException(404, f"Tabel '{name}' tidak ditemukan")
+    return found
+
+
+async def _table_column_names(table: str) -> list[str]:
+    rows = await state.pool.fetch(
+        """SELECT column_name
+           FROM information_schema.columns
+           WHERE table_schema = 'public' AND table_name = $1
+           ORDER BY ordinal_position""",
+        table,
+    )
+    return [r["column_name"] for r in rows]
+
+
+@app.get("/api/db/overview")
+async def db_overview(limit: int = Query(25, ge=1, le=500),
+                      device_id: Optional[str] = Query(None)):
+    """Snapshot database untuk halaman Database (tabel, topik, payload, ESP)."""
+    db_info = await state.pool.fetchrow(
+        """SELECT current_database() AS name,
+                  current_setting('server_version') AS version,
+                  current_setting('TimeZone') AS timezone,
+                  pg_size_pretty(pg_database_size(current_database())) AS size,
+                  pg_database_size(current_database()) AS size_bytes""")
+
+    tables, total_rows = await _list_public_tables()
+    existing_tables = {t["name"] for t in tables}
+
+    devices_list = await device_summaries() if "devices" in existing_tables else []
+    reading_counts = {}
+    if "readings" in existing_tables:
+        reading_counts = {
+            r["device_id"]: int(r["n"])
+            for r in await state.pool.fetch(
+                "SELECT device_id, count(*) AS n FROM readings GROUP BY device_id")
+        }
+    event_counts = {}
+    if "events" in existing_tables:
+        event_counts = {
+            r["device_id"]: int(r["n"])
+            for r in await state.pool.fetch(
+                "SELECT device_id, count(*) AS n FROM events GROUP BY device_id")
+        }
     for dev in devices_list:
         dev["readings_count"] = reading_counts.get(dev["device_id"], 0)
         dev["events_count"] = event_counts.get(dev["device_id"], 0)
 
-    reading_rows = await state.pool.fetch(
-        """SELECT r.id, extract(epoch FROM r.ts) AS ts, r.device_id,
-                  COALESCE(d.name, r.device_id) AS device_name,
-                  r.temperature, r.humidity, r.gas, r.light, r.sound, r.sound_value,
-                  r.motor1, r.motor2, r.relay1, r.relay2, r.mode, r.comfort
-           FROM readings r
-           LEFT JOIN devices d ON d.device_id = r.device_id
-           ORDER BY r.ts DESC
-           LIMIT $1""", limit)
-    readings_out = [{
-        "id": int(x["id"]),
-        "ts": float(x["ts"]),
-        "device_id": x["device_id"],
-        "device_name": x["device_name"],
-        "temperature": None if x["temperature"] is None else round(float(x["temperature"]), 1),
-        "humidity": None if x["humidity"] is None else round(float(x["humidity"]), 1),
-        "gas": x["gas"],
-        "light": x["light"],
-        "sound": bool(x["sound"]),
-        "sound_value": x["sound_value"],
-        "motor1": int(x["motor1"] or 0),
-        "motor2": int(x["motor2"] or 0),
-        "relay1": bool(x["relay1"]),
-        "relay2": bool(x["relay2"]),
-        "mode": x["mode"] or "auto",
-        "comfort": None if x["comfort"] is None else int(x["comfort"]),
-    } for x in reading_rows]
+    # Tabel "Pembacaan Terbaru" mengikuti ruangan/perangkat yang dipilih.
+    # Kosong / all berarti semua perangkat (kompatibel dengan pemanggil lama).
+    reading_device = (device_id or "").strip()
+    if reading_device.lower() in ("", "all", "semua", "*"):
+        reading_device = ""
+    else:
+        reading_device = check_device_id(reading_device)
 
-    event_rows = await state.pool.fetch(
-        """SELECT id, extract(epoch FROM ts) AS ts, device_id, kind, message
-           FROM events ORDER BY ts DESC LIMIT $1""", limit)
-    events_out = [{
-        "id": int(x["id"]),
-        "ts": float(x["ts"]),
-        "device_id": x["device_id"],
-        "kind": x["kind"],
-        "message": x["message"],
-    } for x in event_rows]
+    readings_out = []
+    if "readings" in existing_tables:
+        r_cols = set(await _table_column_names("readings"))
+        reading_where = ""
+        reading_args = [limit]
+        if reading_device and "device_id" in r_cols:
+            reading_args.append(reading_device)
+            reading_where = "WHERE r.device_id = $2"
 
-    setting_rows = await state.pool.fetch(
-        """SELECT device_id, key, value::text AS value, extract(epoch FROM updated_at) AS updated_at
-           FROM device_settings ORDER BY device_id, key""")
-    settings_out = []
-    for x in setting_rows:
-        try:
-            value = json.loads(x["value"])
-        except Exception:
-            value = x["value"]
-        settings_out.append({
+        sel_parts = [
+            "r.id" if "id" in r_cols else "0 AS id",
+            "extract(epoch FROM r.ts) AS ts" if "ts" in r_cols else "extract(epoch FROM now()) AS ts",
+            "r.device_id" if "device_id" in r_cols else "'' AS device_id",
+            ("COALESCE(d.name, r.device_id) AS device_name" if ("devices" in existing_tables and "device_id" in r_cols)
+             else ("r.device_id AS device_name" if "device_id" in r_cols else "'' AS device_name")),
+        ]
+        for cname in ("temperature", "humidity", "gas", "light", "sound", "sound_value", "sound_db",
+                      "motor1", "motor2", "relay1", "relay2", "mode", "comfort"):
+            sel_parts.append(f"r.{cname}" if cname in r_cols else f"NULL AS {cname}")
+        join_sql = "LEFT JOIN devices d ON d.device_id = r.device_id" if ("devices" in existing_tables and "device_id" in r_cols) else ""
+        order_col = "r.ts DESC" if "ts" in r_cols else ("r.id DESC" if "id" in r_cols else "1")
+        reading_sql = f"""SELECT {', '.join(sel_parts)}
+                          FROM readings r
+                          {join_sql}
+                          {reading_where}
+                          ORDER BY {order_col}
+                          LIMIT $1"""
+        reading_rows = await state.pool.fetch(reading_sql, *reading_args)
+        readings_out = [{
+            "id": int(x["id"] or 0),
+            "ts": float(x["ts"]),
             "device_id": x["device_id"],
-            "key": x["key"],
-            "value": value,
-            "updated_at": None if x["updated_at"] is None else float(x["updated_at"]),
-        })
+            "device_name": x["device_name"],
+            "temperature": None if x["temperature"] is None else round(float(x["temperature"]), 1),
+            "humidity": None if x["humidity"] is None else round(float(x["humidity"]), 1),
+            "gas": x["gas"],
+            "light": x["light"],
+            "sound": bool(x["sound"]),
+            "sound_value": x["sound_value"],
+            "sound_db": float(x["sound_db"]) if x["sound_db"] is not None else adc_to_db(x["sound_value"]),
+            "motor1": int(x["motor1"] or 0),
+            "motor2": int(x["motor2"] or 0),
+            "relay1": bool(x["relay1"]),
+            "relay2": bool(x["relay2"]),
+            "mode": x["mode"] or "auto",
+            "comfort": None if x["comfort"] is None else int(x["comfort"]),
+        } for x in reading_rows]
+
+    events_out = []
+    if "events" in existing_tables:
+        e_cols = set(await _table_column_names("events"))
+        e_parts = [
+            "id" if "id" in e_cols else "0 AS id",
+            "extract(epoch FROM ts) AS ts" if "ts" in e_cols else "extract(epoch FROM now()) AS ts",
+            "device_id" if "device_id" in e_cols else "NULL AS device_id",
+            "kind" if "kind" in e_cols else "'info' AS kind",
+            "message" if "message" in e_cols else "'' AS message",
+        ]
+        e_order = "ts DESC" if "ts" in e_cols else ("id DESC" if "id" in e_cols else "1")
+        event_rows = await state.pool.fetch(
+            f"SELECT {', '.join(e_parts)} FROM events ORDER BY {e_order} LIMIT $1", limit)
+        events_out = [{
+            "id": int(x["id"] or 0),
+            "ts": float(x["ts"]),
+            "device_id": x["device_id"],
+            "kind": x["kind"],
+            "message": x["message"],
+        } for x in event_rows]
+
+    settings_out = []
+    if "device_settings" in existing_tables:
+        ds_cols = set(await _table_column_names("device_settings"))
+        ds_parts = [
+            "device_id" if "device_id" in ds_cols else "'' AS device_id",
+            "key" if "key" in ds_cols else "'' AS key",
+            "value::text AS value" if "value" in ds_cols else "'null' AS value",
+            "extract(epoch FROM updated_at) AS updated_at" if "updated_at" in ds_cols else "NULL::double precision AS updated_at",
+        ]
+        ds_order = ", ".join(c for c in ("device_id", "key") if c in ds_cols) or "1"
+        setting_rows = await state.pool.fetch(
+            f"SELECT {', '.join(ds_parts)} FROM device_settings ORDER BY {ds_order}")
+        for x in setting_rows:
+            try:
+                value = json.loads(x["value"])
+            except Exception:
+                value = x["value"]
+            settings_out.append({
+                "device_id": x["device_id"],
+                "key": x["key"],
+                "value": value,
+                "updated_at": None if x["updated_at"] is None else float(x["updated_at"]),
+            })
 
     table_rows_map = {t["name"]: t["rows"] for t in tables}
     net = get_network_ips()
@@ -935,8 +1226,25 @@ async def db_overview(limit: int = Query(15, ge=1, le=100)):
     locator_tailscale = f"tcp/{net['tailscale_ip']}:{net['zenoh_port']}" \
         if net["tailscale_ip"] else None
 
+    missing_core_cols: list[str] = []
+    for tname, req_cols in (
+        ("readings", ("temperature", "humidity", "gas", "light", "sound", "sound_value", "sound_db", "motor1", "motor2", "relay1", "relay2", "mode", "dht_ok", "comfort")),
+        ("events", ("device_id", "ts", "kind", "message")),
+        ("devices", ("name", "location", "enabled", "auth_token", "last_rssi")),
+    ):
+        if tname in existing_tables:
+            t_cols = {c["name"] for c in next((t["columns"] for t in tables if t["name"] == tname), [])}
+            for rc in req_cols:
+                if rc not in t_cols:
+                    missing_core_cols.append(f"{tname}.{rc}")
+
     return {
         "generated_at": time.time(),
+        "readings_device_id": reading_device or None,
+        "retention_days": RETENTION_DAYS,
+        "core_tables": list(CORE_TABLES),
+        "missing_core_tables": [t for t in CORE_TABLES if t not in existing_tables],
+        "missing_core_columns": missing_core_cols,
         "db": {
             "name": db_info["name"],
             "host": DB["host"],
@@ -970,6 +1278,7 @@ async def db_overview(limit: int = Query(15, ge=1, le=100)):
             "backend_endpoint": ZENOH_ENDPOINT,
             "locator_local": locator_local,
             "locator_tailscale": locator_tailscale,
+            "public_api_base": public_api_base(),
             "zenoh_connected": state.zenoh_ok,
         },
         "payload": {
@@ -977,7 +1286,7 @@ async def db_overview(limit: int = Query(15, ge=1, le=100)):
             "example_data": {
                 "device_id": DEFAULT_DEVICE_ID,
                 "key": "sr_tok_xxxxxxxxxxxxxxxx",
-                "t": 26.4, "h": 61.7, "gas": 509, "ldr": 459, "snd": 0, "snd_val": 420,
+                "t": 26.4, "h": 61.7, "gas": 509, "ldr": 459, "snd": 0, "snd_val": 420, "snd_db": 52.5,
                 "m1": 0, "m2": 0, "r1": 0, "r2": 1, "mode": "auto",
                 "cfg": {"temp": 30, "hum": 75, "gas": 1800, "ldr": 1500, "snd": 1800, "sp1": 180, "sp2": 180},
                 "up": 652, "rssi": -63,
@@ -994,25 +1303,26 @@ SHEET_TABLES = {
     "readings": {
         "pk_fields": ["id"],
         "columns": [
-            {"key": "id", "label": "ID", "type": "int", "sql": "r.id", "editable": False},
-            {"key": "ts_wib", "label": "Waktu (WIB)", "type": "text", "sql": "r.ts", "editable": True},
-            {"key": "device_id", "label": "ID Perangkat", "type": "text", "sql": "r.device_id", "editable": True},
-            {"key": "device_name", "label": "Nama Ruangan", "type": "text", "sql": "COALESCE(d.name, r.device_id)", "editable": False},
-            {"key": "location", "label": "Lokasi", "type": "text", "sql": "COALESCE(d.location, '-')", "editable": False},
-            {"key": "temperature", "label": "Suhu (°C)", "type": "num", "sql": "r.temperature", "editable": True},
-            {"key": "humidity", "label": "Kelembapan (%)", "type": "num", "sql": "r.humidity", "editable": True},
-            {"key": "dht_ok", "label": "Status DHT", "type": "text", "sql": "r.dht_ok", "editable": True},
-            {"key": "gas", "label": "Gas MQ-2 (ADC)", "type": "int", "sql": "r.gas", "editable": True},
-            {"key": "light", "label": "Cahaya LDR (ADC)", "type": "int", "sql": "r.light", "editable": True},
-            {"key": "sound_value", "label": "Suara CZN-15E (ADC)", "type": "int", "sql": "r.sound_value", "editable": True},
-            {"key": "sound", "label": "Deteksi Suara", "type": "bool", "sql": "r.sound", "editable": True},
-            {"key": "motor1", "label": "Motor 1 (PWM)", "type": "int", "sql": "r.motor1", "editable": True},
-            {"key": "motor2", "label": "Motor 2 (PWM)", "type": "int", "sql": "r.motor2", "editable": True},
-            {"key": "relay1", "label": "Relay 1 (Gas)", "type": "bool", "sql": "r.relay1", "editable": True},
-            {"key": "relay2", "label": "Relay 2 (Lampu)", "type": "bool", "sql": "r.relay2", "editable": True},
-            {"key": "mode", "label": "Mode", "type": "text", "sql": "r.mode", "editable": True},
-            {"key": "comfort", "label": "Skor Kenyamanan", "type": "int", "sql": "r.comfort", "editable": True},
-            {"key": "ts_iso", "label": "Timestamp ISO", "type": "text", "sql": "r.ts", "editable": True},
+            {"key": "id", "db_col": "id", "label": "ID", "type": "int", "sql": "r.id", "editable": False},
+            {"key": "ts_wib", "db_col": "ts", "label": "Waktu (WIB)", "type": "text", "sql": "r.ts", "editable": True},
+            {"key": "device_id", "db_col": "device_id", "label": "ID Perangkat", "type": "text", "sql": "r.device_id", "editable": True},
+            {"key": "device_name", "db_col": None, "label": "Nama Ruangan", "type": "text", "sql": "COALESCE(d.name, r.device_id)", "editable": False},
+            {"key": "location", "db_col": None, "label": "Lokasi", "type": "text", "sql": "COALESCE(d.location, '-')", "editable": False},
+            {"key": "temperature", "db_col": "temperature", "label": "Suhu (°C)", "type": "num", "sql": "r.temperature", "editable": True},
+            {"key": "humidity", "db_col": "humidity", "label": "Kelembapan (%)", "type": "num", "sql": "r.humidity", "editable": True},
+            {"key": "dht_ok", "db_col": "dht_ok", "label": "Status BME280", "type": "text", "sql": "r.dht_ok", "editable": True},
+            {"key": "gas", "db_col": "gas", "label": "Gas MQ-135", "type": "int", "sql": "r.gas", "editable": True},
+            {"key": "light", "db_col": "light", "label": "Cahaya", "type": "int", "sql": "r.light", "editable": True},
+            {"key": "sound_value", "db_col": "sound_value", "label": "Suara", "type": "int", "sql": "r.sound_value", "editable": True},
+            {"key": "sound_db", "db_col": "sound_db", "label": "Level Suara (dB relatif)", "type": "num", "sql": "r.sound_db", "editable": False},
+            {"key": "sound", "db_col": "sound", "label": "Deteksi Suara", "type": "bool", "sql": "r.sound", "editable": True},
+            {"key": "motor1", "db_col": "motor1", "label": "Motor 1 (PWM)", "type": "int", "sql": "r.motor1", "editable": True},
+            {"key": "motor2", "db_col": "motor2", "label": "Motor 2 (PWM)", "type": "int", "sql": "r.motor2", "editable": True},
+            {"key": "relay1", "db_col": "relay1", "label": "Relay 1", "type": "bool", "sql": "r.relay1", "editable": True},
+            {"key": "relay2", "db_col": "relay2", "label": "Relay 2", "type": "bool", "sql": "r.relay2", "editable": True},
+            {"key": "mode", "db_col": "mode", "label": "Mode", "type": "text", "sql": "r.mode", "editable": True},
+            {"key": "comfort", "db_col": "comfort", "label": "Skor Kenyamanan", "type": "int", "sql": "r.comfort", "editable": True},
+            {"key": "ts_iso", "db_col": "ts", "label": "Timestamp ISO", "type": "text", "sql": "r.ts", "editable": True},
         ],
         "default_sort": "ts_wib",
         "default_dir": "desc",
@@ -1020,13 +1330,13 @@ SHEET_TABLES = {
     "events": {
         "pk_fields": ["id"],
         "columns": [
-            {"key": "id", "label": "ID", "type": "int", "sql": "e.id", "editable": False},
-            {"key": "ts_wib", "label": "Waktu (WIB)", "type": "text", "sql": "e.ts", "editable": True},
-            {"key": "device_id", "label": "ID Perangkat", "type": "text", "sql": "e.device_id", "editable": True},
-            {"key": "device_name", "label": "Nama Ruangan", "type": "text", "sql": "COALESCE(d.name, e.device_id)", "editable": False},
-            {"key": "kind", "label": "Jenis", "type": "text", "sql": "e.kind", "editable": True},
-            {"key": "message", "label": "Pesan", "type": "text", "sql": "e.message", "editable": True},
-            {"key": "ts_iso", "label": "Timestamp ISO", "type": "text", "sql": "e.ts", "editable": True},
+            {"key": "id", "db_col": "id", "label": "ID", "type": "int", "sql": "e.id", "editable": False},
+            {"key": "ts_wib", "db_col": "ts", "label": "Waktu (WIB)", "type": "text", "sql": "e.ts", "editable": True},
+            {"key": "device_id", "db_col": "device_id", "label": "ID Perangkat", "type": "text", "sql": "e.device_id", "editable": True},
+            {"key": "device_name", "db_col": None, "label": "Nama Ruangan", "type": "text", "sql": "COALESCE(d.name, e.device_id)", "editable": False},
+            {"key": "kind", "db_col": "kind", "label": "Jenis", "type": "text", "sql": "e.kind", "editable": True},
+            {"key": "message", "db_col": "message", "label": "Pesan", "type": "text", "sql": "e.message", "editable": True},
+            {"key": "ts_iso", "db_col": "ts", "label": "Timestamp ISO", "type": "text", "sql": "e.ts", "editable": True},
         ],
         "default_sort": "ts_wib",
         "default_dir": "desc",
@@ -1034,15 +1344,15 @@ SHEET_TABLES = {
     "devices": {
         "pk_fields": ["device_id"],
         "columns": [
-            {"key": "device_id", "label": "ID Perangkat", "type": "text", "sql": "device_id", "editable": False},
-            {"key": "name", "label": "Nama Ruangan", "type": "text", "sql": "name", "editable": True},
-            {"key": "location", "label": "Lokasi", "type": "text", "sql": "location", "editable": True},
-            {"key": "enabled", "label": "Aktif", "type": "bool", "sql": "enabled", "editable": True},
-            {"key": "auth_token", "label": "Auth Token", "type": "text", "sql": "auth_token", "editable": True},
-            {"key": "last_rssi", "label": "RSSI (dBm)", "type": "int", "sql": "last_rssi", "editable": True},
-            {"key": "last_seen_wib", "label": "Terakhir Terlihat", "type": "text", "sql": "last_seen", "editable": False},
-            {"key": "readings_count", "label": "Jumlah Readings", "type": "int", "sql": "readings_count", "editable": False},
-            {"key": "created_at_wib", "label": "Dibuat", "type": "text", "sql": "created_at", "editable": False},
+            {"key": "device_id", "db_col": "device_id", "label": "ID Perangkat", "type": "text", "sql": "device_id", "editable": False},
+            {"key": "name", "db_col": "name", "label": "Nama Ruangan", "type": "text", "sql": "name", "editable": True},
+            {"key": "location", "db_col": "location", "label": "Lokasi", "type": "text", "sql": "location", "editable": True},
+            {"key": "enabled", "db_col": "enabled", "label": "Aktif", "type": "bool", "sql": "enabled", "editable": True},
+            {"key": "auth_token", "db_col": "auth_token", "label": "Auth Token", "type": "text", "sql": "auth_token", "editable": True},
+            {"key": "last_rssi", "db_col": "last_rssi", "label": "RSSI (dBm)", "type": "int", "sql": "last_rssi", "editable": True},
+            {"key": "last_seen_wib", "db_col": "last_seen", "label": "Terakhir Terlihat", "type": "text", "sql": "last_seen", "editable": False},
+            {"key": "readings_count", "db_col": None, "label": "Jumlah Readings", "type": "int", "sql": "readings_count", "editable": False},
+            {"key": "created_at_wib", "db_col": "created_at", "label": "Dibuat", "type": "text", "sql": "created_at", "editable": False},
         ],
         "default_sort": "device_id",
         "default_dir": "asc",
@@ -1050,12 +1360,22 @@ SHEET_TABLES = {
     "device_settings": {
         "pk_fields": ["device_id", "key"],
         "columns": [
-            {"key": "device_id", "label": "ID Perangkat", "type": "text", "sql": "device_id", "editable": False},
-            {"key": "key", "label": "Kunci", "type": "text", "sql": "key", "editable": False},
-            {"key": "value", "label": "Nilai (JSONB)", "type": "text", "sql": "value::text", "editable": True},
-            {"key": "updated_at_wib", "label": "Diperbarui", "type": "text", "sql": "updated_at", "editable": False},
+            {"key": "device_id", "db_col": "device_id", "label": "ID Perangkat", "type": "text", "sql": "device_id", "editable": False},
+            {"key": "key", "db_col": "key", "label": "Kunci", "type": "text", "sql": "key", "editable": False},
+            {"key": "value", "db_col": "value", "label": "Nilai (JSONB)", "type": "text", "sql": "value::text", "editable": True},
+            {"key": "updated_at_wib", "db_col": "updated_at", "label": "Diperbarui", "type": "text", "sql": "updated_at", "editable": False},
         ],
         "default_sort": "device_id",
+        "default_dir": "asc",
+    },
+    "settings": {
+        "pk_fields": ["key"],
+        "columns": [
+            {"key": "key", "db_col": "key", "label": "Kunci", "type": "text", "sql": "key", "editable": False},
+            {"key": "value", "db_col": "value", "label": "Nilai (JSONB)", "type": "text", "sql": "value::text", "editable": True},
+            {"key": "updated_at_wib", "db_col": "updated_at", "label": "Diperbarui", "type": "text", "sql": "updated_at", "editable": False},
+        ],
+        "default_sort": "key",
         "default_dir": "asc",
     },
 }
@@ -1068,8 +1388,204 @@ def _fmt_dt(dt):
     return (local_dt.strftime("%Y-%m-%d %H:%M:%S"), local_dt.isoformat(timespec="seconds"))
 
 
+def _pg_col_kind(data_type: str, udt_name: str) -> str:
+    dt = (data_type or "").lower()
+    udt = (udt_name or "").lower()
+    if dt in ("smallint", "integer", "bigint") or udt in ("int2", "int4", "int8"):
+        return "int"
+    if dt in ("real", "double precision", "numeric", "decimal") or udt in ("float4", "float8", "numeric"):
+        return "num"
+    if dt == "boolean" or udt == "bool":
+        return "bool"
+    if "timestamp" in dt or dt == "date":
+        return "ts"
+    if dt in ("json", "jsonb") or udt in ("json", "jsonb"):
+        return "json"
+    return "text"
+
+
+async def _dynamic_table_meta(table: str) -> dict:
+    """Bangun metadata kolom & primary key secara dinamis untuk tabel PostgreSQL apa pun."""
+    col_rows = await state.pool.fetch(
+        """SELECT column_name, data_type, udt_name
+           FROM information_schema.columns
+           WHERE table_schema = 'public' AND table_name = $1
+           ORDER BY ordinal_position""",
+        table,
+    )
+    pk_rows = await state.pool.fetch(
+        """SELECT a.attname AS column_name
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+           WHERE n.nspname = 'public' AND c.relname = $1 AND i.indisprimary
+           ORDER BY array_position(i.indkey, a.attnum)""",
+        table,
+    )
+    pk_cols = [r["column_name"] for r in pk_rows]
+    pk_set = set(pk_cols)
+    columns = []
+    for c in col_rows:
+        cname = c["column_name"]
+        kind = _pg_col_kind(c["data_type"], c["udt_name"])
+        ident = _quote_ident(cname)
+        columns.append({
+            "key": cname,
+            "label": cname,
+            "type": "int" if kind == "int" else ("num" if kind == "num" else ("bool" if kind == "bool" else "text")),
+            "pg_kind": kind,
+            "sql": f"{ident}::text" if kind == "json" else ident,
+            "editable": cname not in pk_set,
+        })
+    uses_ctid = not pk_cols
+    if uses_ctid:
+        pk_fields = ["__ctid"]
+        default_sort = "__ctid"
+    else:
+        pk_fields = pk_cols
+        default_sort = pk_cols[0]
+    col_names = {c["key"] for c in columns}
+    date_col = next((c for c in ("ts", "created_at", "updated_at") if c in col_names), None)
+    return {
+        "pk_fields": pk_fields,
+        "uses_ctid": uses_ctid,
+        "columns": columns,
+        "default_sort": default_sort,
+        "default_dir": "desc" if date_col else "asc",
+        "has_device_col": "device_id" in col_names,
+        "date_col": date_col,
+    }
+
+
+def _build_core_where(
+    table: str,
+    existing_tables: set[str],
+    dev_filter: str,
+    dt_start: Optional[datetime.datetime],
+    dt_end: Optional[datetime.datetime],
+    search_q: str,
+    actual_cols: Optional[set[str]] = None,
+) -> tuple[str, list[Any]]:
+    """Bangun klausa WHERE berparameter untuk filter tabel inti Mode Sheet."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    has_devices = "devices" in existing_tables
+    cols = actual_cols
+
+    def has_col(name: str) -> bool:
+        return cols is None or name in cols
+
+    if table == "readings":
+        if dev_filter and has_col("device_id"):
+            params.append(dev_filter)
+            clauses.append(f"r.device_id = ${len(params)}")
+        if dt_start is not None and has_col("ts"):
+            params.append(dt_start)
+            clauses.append(f"r.ts >= ${len(params)}")
+        if dt_end is not None and has_col("ts"):
+            params.append(dt_end)
+            clauses.append(f"r.ts <= ${len(params)}")
+        if search_q:
+            params.append(f"%{search_q}%")
+            p = f"${len(params)}"
+            s_parts = []
+            if has_col("device_id"):
+                s_parts.append(f"r.device_id ILIKE {p}")
+                if has_devices:
+                    s_parts.append(f"COALESCE(d.name,'') ILIKE {p}")
+                    s_parts.append(f"COALESCE(d.location,'') ILIKE {p}")
+            for cname in ("mode", "id", "temperature", "humidity", "gas", "light", "sound_value", "sound_db", "comfort"):
+                if has_col(cname):
+                    s_parts.append(f"COALESCE(r.{cname}::text,'') ILIKE {p}")
+            if s_parts:
+                clauses.append("(" + " OR ".join(s_parts) + ")")
+    elif table == "events":
+        if dev_filter and has_col("device_id"):
+            params.append(dev_filter)
+            clauses.append(f"e.device_id = ${len(params)}")
+        if dt_start is not None and has_col("ts"):
+            params.append(dt_start)
+            clauses.append(f"e.ts >= ${len(params)}")
+        if dt_end is not None and has_col("ts"):
+            params.append(dt_end)
+            clauses.append(f"e.ts <= ${len(params)}")
+        if search_q:
+            params.append(f"%{search_q}%")
+            p = f"${len(params)}"
+            s_parts = []
+            if has_col("device_id"):
+                s_parts.append(f"COALESCE(e.device_id,'') ILIKE {p}")
+                if has_devices:
+                    s_parts.append(f"COALESCE(d.name,'') ILIKE {p}")
+            for cname in ("kind", "message", "id"):
+                if has_col(cname):
+                    s_parts.append(f"COALESCE(e.{cname}::text,'') ILIKE {p}")
+            if s_parts:
+                clauses.append("(" + " OR ".join(s_parts) + ")")
+    elif table == "devices":
+        if dev_filter and has_col("device_id"):
+            params.append(dev_filter)
+            clauses.append(f"device_id = ${len(params)}")
+        if search_q:
+            params.append(f"%{search_q}%")
+            p = f"${len(params)}"
+            s_parts = [f"COALESCE({c}::text,'') ILIKE {p}" for c in ("device_id", "name", "location", "auth_token") if has_col(c)]
+            if s_parts:
+                clauses.append("(" + " OR ".join(s_parts) + ")")
+    elif table == "device_settings":
+        if dev_filter and has_col("device_id"):
+            params.append(dev_filter)
+            clauses.append(f"device_id = ${len(params)}")
+        if search_q:
+            params.append(f"%{search_q}%")
+            p = f"${len(params)}"
+            s_parts = [f"COALESCE({c}::text,'') ILIKE {p}" for c in ("device_id", "key", "value") if has_col(c)]
+            if s_parts:
+                clauses.append("(" + " OR ".join(s_parts) + ")")
+    elif table == "settings":
+        if search_q:
+            params.append(f"%{search_q}%")
+            p = f"${len(params)}"
+            s_parts = [f"COALESCE({c}::text,'') ILIKE {p}" for c in ("key", "value") if has_col(c)]
+            if s_parts:
+                clauses.append("(" + " OR ".join(s_parts) + ")")
+
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    return where_sql, params
+
+
+def _build_dynamic_where(
+    meta: dict,
+    dev_filter: str,
+    dt_start: Optional[datetime.datetime],
+    dt_end: Optional[datetime.datetime],
+    search_q: str,
+) -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if dev_filter and meta["has_device_col"]:
+        params.append(dev_filter)
+        clauses.append(f"device_id::text = ${len(params)}")
+    if meta["date_col"]:
+        d_ident = _quote_ident(meta["date_col"])
+        if dt_start is not None:
+            params.append(dt_start)
+            clauses.append(f"{d_ident} >= ${len(params)}")
+        if dt_end is not None:
+            params.append(dt_end)
+            clauses.append(f"{d_ident} <= ${len(params)}")
+    if search_q and meta["columns"]:
+        params.append(f"%{search_q}%")
+        p = f"${len(params)}"
+        parts = [f"COALESCE({_quote_ident(c['key'])}::text, '') ILIKE {p}" for c in meta["columns"]]
+        clauses.append("(" + " OR ".join(parts) + ")")
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    return where_sql, params
+
+
 async def _fetch_sheet_data(
-    table: Literal["readings", "events", "devices", "device_settings"],
+    table: str,
     device_id: Optional[str],
     start_date: Optional[str],
     end_date: Optional[str],
@@ -1079,21 +1595,13 @@ async def _fetch_sheet_data(
     limit: Optional[int],
     offset: int,
 ):
-    """Ambil data tabel untuk mode spreadsheet (paginasi atau ekspor penuh)."""
-    spec = SHEET_TABLES[table]
-    col_map = {c["key"]: c for c in spec["columns"]}
-    active_sort = sort_by if sort_by in col_map else spec["default_sort"]
-    active_dir = sort_dir if sort_by in col_map else (sort_dir or spec["default_dir"])
-    if sort_by is None:
-        active_dir = spec["default_dir"]
-    order_sql = f"{col_map[active_sort]['sql']} {'ASC' if active_dir == 'asc' else 'DESC'} NULLS LAST"
-
-    table_counts = {
-        "readings": int(await state.pool.fetchval("SELECT count(*) FROM readings") or 0),
-        "events": int(await state.pool.fetchval("SELECT count(*) FROM events") or 0),
-        "devices": int(await state.pool.fetchval("SELECT count(*) FROM devices") or 0),
-        "device_settings": int(await state.pool.fetchval("SELECT count(*) FROM device_settings") or 0),
-    }
+    """Ambil data tabel apa saja untuk mode spreadsheet (paginasi kapasitas besar atau ekspor penuh)."""
+    table = await _ensure_public_table(table)
+    tables_meta, _ = await _list_public_tables()
+    existing_tables = {t["name"] for t in tables_meta}
+    table_counts = {t["name"]: t["rows"] for t in tables_meta}
+    has_devices = "devices" in existing_tables
+    has_readings = "readings" in existing_tables
 
     dev_filter = (device_id or "").strip()
     if dev_filter.lower() in ("", "all", "semua", "*"):
@@ -1105,234 +1613,375 @@ async def _fetch_sheet_data(
     dt_end = parse_date_param(end_date, is_end=True)
     search_q = (q or "").strip()
 
-    clauses = []
-    params = []
+    # limit == 0 berarti tampilkan seluruh baris (dibatasi aman pada SHEET_MAX_ROWS).
+    # limit is None dipakai oleh ekspor CSV penuh tanpa batas baris.
+    effective_limit = SHEET_MAX_ROWS if limit == 0 else limit
 
-    if table == "readings":
-        if dev_filter:
-            params.append(dev_filter)
-            clauses.append(f"r.device_id = ${len(params)}")
-        if dt_start is not None:
-            params.append(dt_start)
-            clauses.append(f"r.ts >= ${len(params)}")
-        if dt_end is not None:
-            params.append(dt_end)
-            clauses.append(f"r.ts <= ${len(params)}")
-        if search_q:
-            params.append(f"%{search_q}%")
-            p = f"${len(params)}"
-            clauses.append(
-                f"(r.device_id ILIKE {p} OR COALESCE(d.name,'') ILIKE {p} OR COALESCE(d.location,'') ILIKE {p} "
-                f"OR COALESCE(r.mode,'') ILIKE {p} OR r.id::text ILIKE {p} OR COALESCE(r.temperature::text,'') ILIKE {p} "
-                f"OR COALESCE(r.gas::text,'') ILIKE {p} OR COALESCE(r.sound_value::text,'') ILIKE {p})"
+    if table in SHEET_TABLES:
+        spec = SHEET_TABLES[table]
+        actual_cols = set(await _table_column_names(table))
+        pk_set = set(spec["pk_fields"])
+        active_cols = [
+            c for c in spec["columns"]
+            if (c["db_col"] is None and (table != "devices" or has_readings))
+            or (c["db_col"] in actual_cols)
+        ]
+        if not active_cols:
+            active_cols = spec["columns"]
+        col_map = {c["key"]: c for c in active_cols}
+        fallback_sort = spec["default_sort"] if spec["default_sort"] in col_map else active_cols[0]["key"]
+        active_sort = sort_by if sort_by in col_map else fallback_sort
+        active_dir = sort_dir if sort_by in col_map else (sort_dir or spec["default_dir"])
+        if sort_by is None:
+            active_dir = spec["default_dir"]
+
+        sort_expr = col_map[active_sort]["sql"]
+        if table in ("readings", "events") and not has_devices:
+            if active_sort == "device_name":
+                sort_expr = ("r.device_id" if table == "readings" else "e.device_id") if "device_id" in actual_cols else "1"
+            elif active_sort == "location":
+                sort_expr = "'-'"
+        if table == "devices" and not has_readings and active_sort == "readings_count":
+            sort_expr = "0"
+        order_sql = f"{sort_expr} {'ASC' if active_dir == 'asc' else 'DESC'} NULLS LAST"
+
+        where_sql, params = _build_core_where(
+            table, existing_tables, dev_filter, dt_start, dt_end, search_q, actual_cols
+        )
+        has_device_col = table in ("readings", "events", "devices", "device_settings") and ("device_id" in actual_cols)
+        has_date_col = table in ("readings", "events") and ("ts" in actual_cols)
+        pk_fields = [k for k in spec["pk_fields"] if k in actual_cols]
+        columns_out = [
+            {
+                "key": c["key"],
+                "db_col": c["db_col"],
+                "label": c["label"],
+                "type": c["type"],
+                "editable": bool(c.get("editable")),
+                "clearable": bool(c["db_col"] and c["db_col"] not in pk_set),
+                "droppable": bool(c["db_col"] and c["db_col"] not in pk_set),
+            }
+            for c in active_cols
+        ]
+
+        if table == "readings":
+            join_sql = "LEFT JOIN devices d ON d.device_id = r.device_id" if (has_devices and "device_id" in actual_cols) else ""
+            sel_name = "COALESCE(d.name, r.device_id) AS device_name" if (has_devices and "device_id" in actual_cols) else ("r.device_id AS device_name" if "device_id" in actual_cols else "'-' AS device_name")
+            sel_loc = "COALESCE(d.location, '-') AS location" if (has_devices and "device_id" in actual_cols) else "'-' AS location"
+            filtered_total = int(await state.pool.fetchval(
+                f"SELECT count(*) FROM readings r {join_sql} {where_sql}", *params) or 0)
+            fetch_params = list(params)
+            limit_sql = ""
+            if effective_limit is not None:
+                fetch_params.extend([effective_limit, offset])
+                limit_sql = f"LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
+            r_sel = [
+                "r.id" if "id" in actual_cols else "0 AS id",
+                "r.ts" if "ts" in actual_cols else "NULL::timestamptz AS ts",
+                "r.device_id" if "device_id" in actual_cols else "'-' AS device_id",
+                sel_name,
+                sel_loc,
+            ] + [f"r.{cname}" if cname in actual_cols else f"NULL AS {cname}" for cname in (
+                "temperature", "humidity", "dht_ok", "gas", "light", "sound",
+                "sound_value", "sound_db", "motor1", "motor2", "relay1", "relay2", "mode", "comfort"
+            )]
+            tie_order = ", r.id DESC" if "id" in actual_cols else ""
+            db_rows = await state.pool.fetch(
+                f"""SELECT {', '.join(r_sel)}
+                    FROM readings r
+                    {join_sql}
+                    {where_sql}
+                    ORDER BY {order_sql}{tie_order}
+                    {limit_sql}""",
+                *fetch_params,
             )
-        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        filtered_total = int(await state.pool.fetchval(
-            f"SELECT count(*) FROM readings r LEFT JOIN devices d ON d.device_id = r.device_id {where_sql}",
-            *params,
-        ) or 0)
-        limit_sql = ""
-        fetch_params = list(params)
-        if limit is not None:
-            fetch_params.extend([limit, offset])
-            limit_sql = f"LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
-        db_rows = await state.pool.fetch(
-            f"""SELECT r.id, r.ts, r.device_id, COALESCE(d.name, r.device_id) AS device_name,
-                       COALESCE(d.location, '-') AS location,
-                       r.temperature, r.humidity, r.dht_ok, r.gas, r.light, r.sound, r.sound_value,
-                       r.motor1, r.motor2, r.relay1, r.relay2, r.mode, r.comfort
-                FROM readings r
-                LEFT JOIN devices d ON d.device_id = r.device_id
-                {where_sql}
-                ORDER BY {order_sql}, r.id DESC
-                {limit_sql}""",
-            *fetch_params,
-        )
-        rows = []
-        for x in db_rows:
-            ts_wib, ts_iso = _fmt_dt(x["ts"])
-            rows.append({
-                "id": int(x["id"]),
-                "ts_wib": ts_wib,
-                "device_id": x["device_id"],
-                "device_name": x["device_name"],
-                "location": x["location"],
-                "temperature": None if x["temperature"] is None else round(float(x["temperature"]), 1),
-                "humidity": None if x["humidity"] is None else round(float(x["humidity"]), 1),
-                "dht_ok": "Normal" if x["dht_ok"] else "Error",
-                "gas": x["gas"],
-                "light": x["light"],
-                "sound_value": x["sound_value"],
-                "sound": "Ya" if x["sound"] else "Tidak",
-                "motor1": int(x["motor1"] or 0),
-                "motor2": int(x["motor2"] or 0),
-                "relay1": "ON" if x["relay1"] else "OFF",
-                "relay2": "ON" if x["relay2"] else "OFF",
-                "mode": "Otomatis" if x["mode"] == "auto" else "Manual",
-                "comfort": x["comfort"],
-                "ts_iso": ts_iso,
-            })
+            rows = []
+            for x in db_rows:
+                ts_wib, ts_iso = _fmt_dt(x["ts"])
+                row_item = {
+                    "id": int(x["id"] or 0),
+                    "ts_wib": ts_wib,
+                    "device_id": x["device_id"],
+                    "device_name": x["device_name"],
+                    "location": x["location"],
+                    "temperature": None if x["temperature"] is None else round(float(x["temperature"]), 1),
+                    "humidity": None if x["humidity"] is None else round(float(x["humidity"]), 1),
+                    "dht_ok": None if x["dht_ok"] is None else ("Normal" if x["dht_ok"] else "Error"),
+                    "gas": x["gas"],
+                    "light": x["light"],
+                    "sound_value": x["sound_value"],
+                    "sound_db": (round(float(x["sound_db"]), 1) if x["sound_db"] is not None
+                                 else adc_to_db(x["sound_value"])),
+                    "sound": None if x["sound"] is None else ("Ya" if x["sound"] else "Tidak"),
+                    "motor1": None if x["motor1"] is None else int(x["motor1"]),
+                    "motor2": None if x["motor2"] is None else int(x["motor2"]),
+                    "relay1": None if x["relay1"] is None else ("ON" if x["relay1"] else "OFF"),
+                    "relay2": None if x["relay2"] is None else ("ON" if x["relay2"] else "OFF"),
+                    "mode": None if x["mode"] is None else ("Otomatis" if x["mode"] == "auto" else "Manual"),
+                    "comfort": x["comfort"],
+                    "ts_iso": ts_iso,
+                }
+                rows.append({k: row_item[k] for k in col_map})
 
-    elif table == "events":
-        if dev_filter:
-            params.append(dev_filter)
-            clauses.append(f"e.device_id = ${len(params)}")
-        if dt_start is not None:
-            params.append(dt_start)
-            clauses.append(f"e.ts >= ${len(params)}")
-        if dt_end is not None:
-            params.append(dt_end)
-            clauses.append(f"e.ts <= ${len(params)}")
-        if search_q:
-            params.append(f"%{search_q}%")
-            p = f"${len(params)}"
-            clauses.append(
-                f"(COALESCE(e.device_id,'') ILIKE {p} OR COALESCE(d.name,'') ILIKE {p} "
-                f"OR COALESCE(e.kind,'') ILIKE {p} OR COALESCE(e.message,'') ILIKE {p} OR e.id::text ILIKE {p})"
+        elif table == "events":
+            join_sql = "LEFT JOIN devices d ON d.device_id = e.device_id" if (has_devices and "device_id" in actual_cols) else ""
+            sel_name = "COALESCE(d.name, e.device_id) AS device_name" if (has_devices and "device_id" in actual_cols) else ("e.device_id AS device_name" if "device_id" in actual_cols else "'-' AS device_name")
+            filtered_total = int(await state.pool.fetchval(
+                f"SELECT count(*) FROM events e {join_sql} {where_sql}", *params) or 0)
+            fetch_params = list(params)
+            limit_sql = ""
+            if effective_limit is not None:
+                fetch_params.extend([effective_limit, offset])
+                limit_sql = f"LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
+            e_sel = [
+                "e.id" if "id" in actual_cols else "0 AS id",
+                "e.ts" if "ts" in actual_cols else "NULL::timestamptz AS ts",
+                "e.device_id" if "device_id" in actual_cols else "'-' AS device_id",
+                sel_name,
+                "e.kind" if "kind" in actual_cols else "NULL AS kind",
+                "e.message" if "message" in actual_cols else "NULL AS message",
+            ]
+            tie_order = ", e.id DESC" if "id" in actual_cols else ""
+            db_rows = await state.pool.fetch(
+                f"""SELECT {', '.join(e_sel)}
+                    FROM events e
+                    {join_sql}
+                    {where_sql}
+                    ORDER BY {order_sql}{tie_order}
+                    {limit_sql}""",
+                *fetch_params,
             )
-        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        filtered_total = int(await state.pool.fetchval(
-            f"SELECT count(*) FROM events e LEFT JOIN devices d ON d.device_id = e.device_id {where_sql}",
-            *params,
-        ) or 0)
-        limit_sql = ""
-        fetch_params = list(params)
-        if limit is not None:
-            fetch_params.extend([limit, offset])
-            limit_sql = f"LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
-        db_rows = await state.pool.fetch(
-            f"""SELECT e.id, e.ts, e.device_id, COALESCE(d.name, e.device_id) AS device_name, e.kind, e.message
-                FROM events e
-                LEFT JOIN devices d ON d.device_id = e.device_id
-                {where_sql}
-                ORDER BY {order_sql}, e.id DESC
-                {limit_sql}""",
-            *fetch_params,
-        )
-        rows = []
-        for x in db_rows:
-            ts_wib, ts_iso = _fmt_dt(x["ts"])
-            rows.append({
-                "id": int(x["id"]),
-                "ts_wib": ts_wib,
-                "device_id": x["device_id"] or "-",
-                "device_name": x["device_name"] or "-",
-                "kind": x["kind"] or "-",
-                "message": x["message"] or "",
-                "ts_iso": ts_iso,
-            })
+            rows = []
+            for x in db_rows:
+                ts_wib, ts_iso = _fmt_dt(x["ts"])
+                row_item = {
+                    "id": int(x["id"] or 0),
+                    "ts_wib": ts_wib,
+                    "device_id": x["device_id"] or "-",
+                    "device_name": x["device_name"] or "-",
+                    "kind": x["kind"] or "-",
+                    "message": x["message"] or "",
+                    "ts_iso": ts_iso,
+                }
+                rows.append({k: row_item[k] for k in col_map})
 
-    elif table == "devices":
-        if dev_filter:
-            params.append(dev_filter)
-            clauses.append(f"device_id = ${len(params)}")
-        if search_q:
-            params.append(f"%{search_q}%")
-            p = f"${len(params)}"
-            clauses.append(
-                f"(device_id ILIKE {p} OR COALESCE(name,'') ILIKE {p} OR COALESCE(location,'') ILIKE {p} OR COALESCE(auth_token,'') ILIKE {p})"
+        elif table == "devices":
+            filtered_total = int(await state.pool.fetchval(
+                f"SELECT count(*) FROM devices {where_sql}", *params) or 0)
+            fetch_params = list(params)
+            limit_sql = ""
+            if effective_limit is not None:
+                fetch_params.extend([effective_limit, offset])
+                limit_sql = f"LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
+            rc_sql = "(SELECT count(*) FROM readings r WHERE r.device_id = d.device_id)" if (has_readings and "device_id" in actual_cols) else "0"
+            d_sel = [
+                "d.device_id" if "device_id" in actual_cols else "'-' AS device_id",
+                "d.name" if "name" in actual_cols else "'-' AS name",
+                "d.location" if "location" in actual_cols else "NULL AS location",
+                "d.enabled" if "enabled" in actual_cols else "true AS enabled",
+                "d.auth_token" if "auth_token" in actual_cols else "NULL AS auth_token",
+                "d.last_rssi" if "last_rssi" in actual_cols else "NULL AS last_rssi",
+                "d.last_seen" if "last_seen" in actual_cols else "NULL::timestamptz AS last_seen",
+                "d.created_at" if "created_at" in actual_cols else "NULL::timestamptz AS created_at",
+                f"{rc_sql} AS readings_count",
+            ]
+            db_rows = await state.pool.fetch(
+                f"""SELECT * FROM (
+                      SELECT {', '.join(d_sel)}
+                      FROM devices d
+                    ) sub
+                    {where_sql}
+                    ORDER BY {order_sql}
+                    {limit_sql}""",
+                *fetch_params,
             )
-        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            rows = []
+            for x in db_rows:
+                ls_wib, _ = _fmt_dt(x["last_seen"])
+                ca_wib, _ = _fmt_dt(x["created_at"])
+                row_item = {
+                    "device_id": x["device_id"],
+                    "name": x["name"],
+                    "location": x["location"] or "-",
+                    "enabled": None if x["enabled"] is None else ("Ya" if x["enabled"] else "Tidak"),
+                    "auth_token": x["auth_token"] or "-",
+                    "last_rssi": x["last_rssi"],
+                    "last_seen_wib": ls_wib or "Belum pernah",
+                    "readings_count": int(x["readings_count"] or 0),
+                    "created_at_wib": ca_wib,
+                }
+                rows.append({k: row_item[k] for k in col_map})
+
+        elif table == "device_settings":
+            filtered_total = int(await state.pool.fetchval(
+                f"SELECT count(*) FROM device_settings {where_sql}", *params) or 0)
+            fetch_params = list(params)
+            limit_sql = ""
+            if effective_limit is not None:
+                fetch_params.extend([effective_limit, offset])
+                limit_sql = f"LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
+            ds_sel = [
+                "device_id" if "device_id" in actual_cols else "'-' AS device_id",
+                "key" if "key" in actual_cols else "'-' AS key",
+                "value::text AS value" if "value" in actual_cols else "NULL AS value",
+                "updated_at" if "updated_at" in actual_cols else "NULL::timestamptz AS updated_at",
+            ]
+            db_rows = await state.pool.fetch(
+                f"""SELECT {', '.join(ds_sel)}
+                    FROM device_settings
+                    {where_sql}
+                    ORDER BY {order_sql}
+                    {limit_sql}""",
+                *fetch_params,
+            )
+            rows = []
+            for x in db_rows:
+                up_wib, _ = _fmt_dt(x["updated_at"])
+                row_item = {
+                    "device_id": x["device_id"],
+                    "key": x["key"],
+                    "value": x["value"],
+                    "updated_at_wib": up_wib,
+                }
+                rows.append({k: row_item[k] for k in col_map})
+
+        else:  # settings
+            filtered_total = int(await state.pool.fetchval(
+                f"SELECT count(*) FROM settings {where_sql}", *params) or 0)
+            fetch_params = list(params)
+            limit_sql = ""
+            if effective_limit is not None:
+                fetch_params.extend([effective_limit, offset])
+                limit_sql = f"LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
+            s_sel = [
+                "key" if "key" in actual_cols else "'-' AS key",
+                "value::text AS value" if "value" in actual_cols else "NULL AS value",
+                "updated_at" if "updated_at" in actual_cols else "NULL::timestamptz AS updated_at",
+            ]
+            db_rows = await state.pool.fetch(
+                f"""SELECT {', '.join(s_sel)}
+                    FROM settings
+                    {where_sql}
+                    ORDER BY {order_sql}
+                    {limit_sql}""",
+                *fetch_params,
+            )
+            rows = []
+            for x in db_rows:
+                up_wib, _ = _fmt_dt(x["updated_at"])
+                row_item = {
+                    "key": x["key"],
+                    "value": x["value"],
+                    "updated_at_wib": up_wib,
+                }
+                rows.append({k: row_item[k] for k in col_map})
+
+    else:
+        meta = await _dynamic_table_meta(table)
+        ident = _quote_ident(table)
+        col_map = {c["key"]: c for c in meta["columns"]}
+        pk_set = set(meta["pk_fields"])
+        active_sort = sort_by if sort_by in col_map else meta["default_sort"]
+        active_dir = sort_dir if sort_by in col_map else (sort_dir or meta["default_dir"])
+        if sort_by is None:
+            active_dir = meta["default_dir"]
+
+        if active_sort == "__ctid":
+            order_sql = f"ctid {'ASC' if active_dir == 'asc' else 'DESC'}"
+        elif active_sort in col_map:
+            order_sql = f"{_quote_ident(active_sort)} {'ASC' if active_dir == 'asc' else 'DESC'} NULLS LAST"
+        else:
+            order_sql = "ctid ASC"
+
+        where_sql, params = _build_dynamic_where(meta, dev_filter, dt_start, dt_end, search_q)
+        has_device_col = meta["has_device_col"]
+        has_date_col = bool(meta["date_col"])
+        pk_fields = meta["pk_fields"]
+        columns_out = [
+            {
+                "key": c["key"],
+                "db_col": c["key"],
+                "label": c["label"],
+                "type": c["type"],
+                "editable": bool(c.get("editable")),
+                "clearable": c["key"] not in pk_set,
+                "droppable": c["key"] not in pk_set,
+            }
+            for c in meta["columns"]
+        ]
+
         filtered_total = int(await state.pool.fetchval(
-            f"SELECT count(*) FROM devices {where_sql}", *params) or 0)
-        limit_sql = ""
+            f"SELECT count(*) FROM {ident} {where_sql}", *params) or 0)
         fetch_params = list(params)
-        if limit is not None:
-            fetch_params.extend([limit, offset])
+        limit_sql = ""
+        if effective_limit is not None:
+            fetch_params.extend([effective_limit, offset])
             limit_sql = f"LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
+        select_cols = ["ctid::text AS __ctid"] + [
+            f"{_quote_ident(c['key'])}::text AS {_quote_ident(c['key'])}" if c["pg_kind"] == "json" else _quote_ident(c["key"])
+            for c in meta["columns"]
+        ]
         db_rows = await state.pool.fetch(
-            f"""SELECT * FROM (
-                  SELECT d.device_id, d.name, d.location, d.enabled, d.auth_token, d.last_rssi,
-                         d.last_seen, d.created_at,
-                         (SELECT count(*) FROM readings r WHERE r.device_id = d.device_id) AS readings_count
-                  FROM devices d
-                ) sub
-                {where_sql}
-                ORDER BY {order_sql}
-                {limit_sql}""",
+            f"SELECT {', '.join(select_cols)} FROM {ident} {where_sql} ORDER BY {order_sql} {limit_sql}",
             *fetch_params,
         )
         rows = []
         for x in db_rows:
-            ls_wib, _ = _fmt_dt(x["last_seen"])
-            ca_wib, _ = _fmt_dt(x["created_at"])
-            rows.append({
-                "device_id": x["device_id"],
-                "name": x["name"],
-                "location": x["location"] or "-",
-                "enabled": "Ya" if x["enabled"] else "Tidak",
-                "auth_token": x["auth_token"] or "-",
-                "last_rssi": x["last_rssi"],
-                "last_seen_wib": ls_wib or "Belum pernah",
-                "readings_count": int(x["readings_count"] or 0),
-                "created_at_wib": ca_wib,
-            })
+            item: dict[str, Any] = {}
+            if meta["uses_ctid"]:
+                item["__ctid"] = x["__ctid"]
+            for c in meta["columns"]:
+                v = x[c["key"]]
+                if v is None:
+                    item[c["key"]] = None
+                elif c["pg_kind"] == "ts" and hasattr(v, "astimezone"):
+                    item[c["key"]] = _fmt_dt(v)[0]
+                elif c["pg_kind"] == "bool":
+                    item[c["key"]] = "Ya" if v else "Tidak"
+                elif c["pg_kind"] == "num":
+                    item[c["key"]] = round(float(v), 4)
+                else:
+                    item[c["key"]] = v if isinstance(v, (int, float, str)) else str(v)
+            rows.append(item)
 
-    else:  # device_settings
-        if dev_filter:
-            params.append(dev_filter)
-            clauses.append(f"device_id = ${len(params)}")
-        if search_q:
-            params.append(f"%{search_q}%")
-            p = f"${len(params)}"
-            clauses.append(f"(device_id ILIKE {p} OR key ILIKE {p} OR value::text ILIKE {p})")
-        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        filtered_total = int(await state.pool.fetchval(
-            f"SELECT count(*) FROM device_settings {where_sql}", *params) or 0)
-        limit_sql = ""
-        fetch_params = list(params)
-        if limit is not None:
-            fetch_params.extend([limit, offset])
-            limit_sql = f"LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
-        db_rows = await state.pool.fetch(
-            f"""SELECT device_id, key, value::text AS value, updated_at
-                FROM device_settings
-                {where_sql}
-                ORDER BY {order_sql}
-                {limit_sql}""",
-            *fetch_params,
-        )
-        rows = []
-        for x in db_rows:
-            up_wib, _ = _fmt_dt(x["updated_at"])
-            rows.append({
-                "device_id": x["device_id"],
-                "key": x["key"],
-                "value": x["value"],
-                "updated_at_wib": up_wib,
-            })
-
+    truncated = bool(limit == 0 and filtered_total > len(rows))
     return {
         "table": table,
-        "pk_fields": spec["pk_fields"],
-        "total": table_counts[table],
+        "is_core": table in CORE_TABLES,
+        "pk_fields": pk_fields,
+        "total": table_counts.get(table, filtered_total),
         "filtered_total": filtered_total,
+        "truncated": truncated,
+        "max_rows": SHEET_MAX_ROWS,
+        "has_device_col": has_device_col,
+        "has_date_col": has_date_col,
         "table_counts": table_counts,
+        "tables": [
+            {"name": t["name"], "rows": t["rows"], "size": t["size"], "is_core": t["is_core"]}
+            for t in tables_meta
+        ],
         "limit": limit if limit is not None else filtered_total,
         "offset": offset,
         "sort_by": active_sort,
         "sort_dir": active_dir,
-        "columns": [
-            {"key": c["key"], "label": c["label"], "type": c["type"], "editable": bool(c.get("editable"))}
-            for c in spec["columns"]
-        ],
+        "columns": columns_out,
         "rows": rows,
     }
 
 
 @app.get("/api/db/sheet")
 async def db_sheet(
-    table: Literal["readings", "events", "devices", "device_settings"] = Query("readings"),
+    table: str = Query("readings"),
     device_id: Optional[str] = Query(None),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     q: Optional[str] = Query(None),
     sort_by: Optional[str] = Query(None),
     sort_dir: Literal["asc", "desc"] = Query("desc"),
-    limit: int = Query(250, ge=1, le=2000),
+    limit: int = Query(500, ge=0, le=SHEET_MAX_ROWS),
     offset: int = Query(0, ge=0),
 ):
-    """Endpoint spreadsheet lengkap dengan filter, pencarian, sort, dan paginasi."""
+    """Endpoint spreadsheet lengkap dengan filter, pencarian, sort, dan paginasi kapasitas besar."""
     return await _fetch_sheet_data(
         table, device_id, start_date, end_date, q, sort_by, sort_dir, limit, offset
     )
@@ -1340,7 +1989,7 @@ async def db_sheet(
 
 @app.get("/api/db/sheet.csv")
 async def db_sheet_csv(
-    table: Literal["readings", "events", "devices", "device_settings"] = Query("readings"),
+    table: str = Query("readings"),
     device_id: Optional[str] = Query(None),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
@@ -1354,7 +2003,9 @@ async def db_sheet_csv(
     )
     buf = io.StringIO()
     buf.write("\ufeff")
-    w = csv.writer(buf)
+    # Pakai titik koma agar Microsoft Excel berlocale Indonesia langsung
+    # memecah setiap kolom menjadi sel terpisah (koma dianggap desimal).
+    w = csv.writer(buf, delimiter=";")
     cols = data["columns"]
     w.writerow([c["label"] for c in cols])
     for row in data["rows"]:
@@ -1369,9 +2020,37 @@ async def db_sheet_csv(
 
 
 class SheetRowPatch(BaseModel):
-    table: Literal["readings", "events", "devices", "device_settings"]
+    table: str
     pk: dict[str, Any]
     updates: dict[str, Any]
+
+
+class SheetDeleteReq(BaseModel):
+    table: str
+    mode: Literal["pks", "filtered", "truncate"] = "pks"
+    pks: Optional[list[dict[str, Any]]] = None
+    device_id: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    q: Optional[str] = None
+    reset_identity: bool = True
+
+
+class SheetColumnDeleteReq(BaseModel):
+    table: str
+    column: str
+    mode: Literal["clear", "drop"] = "clear"
+    scope: Literal["all", "filtered", "pks"] = "all"
+    pks: Optional[list[dict[str, Any]]] = None
+    device_id: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    q: Optional[str] = None
+
+
+class DbWipeReq(BaseModel):
+    mode: Literal["truncate_all", "drop_all"] = "truncate_all"
+    confirm: str = ""
 
 
 def _is_blank_cell(val: Any) -> bool:
@@ -1448,13 +2127,46 @@ def _parse_mode_cell(val: Any) -> str:
     raise HTTPException(400, f"Mode harus 'auto' (Otomatis) atau 'manual': {val}")
 
 
+def _coerce_dynamic_cell(val: Any, col: dict) -> tuple[Any, str]:
+    """Konversi nilai sel ke tipe PostgreSQL kolom tabel dinamis."""
+    kind = col.get("pg_kind", "text")
+    field = col["key"]
+    if kind == "int":
+        return _parse_int_cell(val, field), ""
+    if kind == "num":
+        return _parse_float_cell(val, field), ""
+    if kind == "bool":
+        return (None if _is_blank_cell(val) else _parse_bool_cell(val, field)), ""
+    if kind == "ts":
+        return (None if _is_blank_cell(val) else _parse_ts_cell(val, field)), ""
+    if kind == "json":
+        if _is_blank_cell(val):
+            return None, "::jsonb"
+        if isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+            except Exception as exc:
+                raise HTTPException(400, f"Nilai JSON tidak valid untuk '{field}': {exc}")
+        else:
+            parsed = val
+        return json.dumps(parsed), "::jsonb"
+    return (None if val is None else str(val)), ""
+
+
+def _parse_pg_delete_count(res: str) -> int:
+    try:
+        return int(str(res).split()[-1])
+    except Exception:
+        return 0
+
+
 @app.patch("/api/db/sheet/row")
 async def update_sheet_row(body: SheetRowPatch):
-    """Edit satu baris pada tabel database dari Mode Sheet."""
+    """Edit satu baris pada tabel database dari Mode Sheet (tabel inti maupun kustom)."""
     if not body.updates:
         raise HTTPException(400, "Tidak ada kolom yang diubah")
 
-    table = body.table
+    table = await _ensure_public_table(body.table)
     pk = body.pk or {}
     updates = body.updates
     set_parts: list[str] = []
@@ -1561,33 +2273,513 @@ async def update_sheet_row(body: SheetRowPatch):
         await broadcast({"type": "device", "device_id": dev_id})
         return {"ok": True, "table": table, "pk": {"device_id": dev_id}}
 
-    # device_settings
-    dev_id = check_device_id(str(pk.get("device_id") or ""))
-    s_key = str(pk.get("key") or "").strip()
-    if not s_key:
-        raise HTTPException(400, "Primary key 'key' wajib diisi")
-    if "value" not in updates:
-        raise HTTPException(400, "Kolom yang dapat diubah pada device_settings hanya 'value'")
-    raw_val = updates["value"]
-    if isinstance(raw_val, str):
-        try:
-            parsed_json = json.loads(raw_val)
-        except Exception as exc:
-            raise HTTPException(400, f"Nilai JSONB tidak valid: {exc}")
+    if table == "device_settings":
+        dev_id = check_device_id(str(pk.get("device_id") or ""))
+        s_key = str(pk.get("key") or "").strip()
+        if not s_key:
+            raise HTTPException(400, "Primary key 'key' wajib diisi")
+        if "value" not in updates:
+            raise HTTPException(400, "Kolom yang dapat diubah pada device_settings hanya 'value'")
+        raw_val = updates["value"]
+        if isinstance(raw_val, str):
+            try:
+                parsed_json = json.loads(raw_val)
+            except Exception as exc:
+                raise HTTPException(400, f"Nilai JSONB tidak valid: {exc}")
+        else:
+            parsed_json = raw_val
+        add_set("value", json.dumps(parsed_json), "::jsonb")
+        set_parts.append("updated_at = now()")
+        params.extend([dev_id, s_key])
+        res = await state.pool.execute(
+            f"UPDATE device_settings SET {', '.join(set_parts)} WHERE device_id = ${len(params) - 1} AND key = ${len(params)}",
+            *params,
+        )
+        if res == "UPDATE 0":
+            raise HTTPException(404, f"Setting ({dev_id}, {s_key}) tidak ditemukan")
+        if s_key == "cfg" and isinstance(parsed_json, dict) and dev_id in state.devices:
+            state.devices[dev_id].saved_cfg = parsed_json
+        return {"ok": True, "table": table, "pk": {"device_id": dev_id, "key": s_key}}
+
+    if table == "settings":
+        s_key = str(pk.get("key") or "").strip()
+        if not s_key:
+            raise HTTPException(400, "Primary key 'key' wajib diisi")
+        if "value" not in updates:
+            raise HTTPException(400, "Kolom yang dapat diubah pada settings hanya 'value'")
+        raw_val = updates["value"]
+        if isinstance(raw_val, str):
+            try:
+                parsed_json = json.loads(raw_val)
+            except Exception as exc:
+                raise HTTPException(400, f"Nilai JSONB tidak valid: {exc}")
+        else:
+            parsed_json = raw_val
+        add_set("value", json.dumps(parsed_json), "::jsonb")
+        set_parts.append("updated_at = now()")
+        params.append(s_key)
+        res = await state.pool.execute(
+            f"UPDATE settings SET {', '.join(set_parts)} WHERE key = ${len(params)}",
+            *params,
+        )
+        if res == "UPDATE 0":
+            raise HTTPException(404, f"Setting '{s_key}' tidak ditemukan")
+        return {"ok": True, "table": table, "pk": {"key": s_key}}
+
+    # Tabel kustom / dinamis
+    meta = await _dynamic_table_meta(table)
+    col_map = {c["key"]: c for c in meta["columns"]}
+    for k, v in updates.items():
+        if k not in col_map or not col_map[k]["editable"]:
+            continue
+        coerced, cast = _coerce_dynamic_cell(v, col_map[k])
+        add_set(_quote_ident(k), coerced, cast)
+    if not set_parts:
+        raise HTTPException(400, f"Tidak ada kolom yang dapat diubah pada tabel '{table}'")
+
+    where_parts = []
+    if meta["uses_ctid"]:
+        ctid_val = str(pk.get("__ctid") or "").strip()
+        if not ctid_val:
+            raise HTTPException(400, "Identifier '__ctid' wajib diisi")
+        params.append(ctid_val)
+        where_parts.append(f"ctid = ${len(params)}::text::tid")
     else:
-        parsed_json = raw_val
-    add_set("value", json.dumps(parsed_json), "::jsonb")
-    set_parts.append("updated_at = now()")
-    params.extend([dev_id, s_key])
+        for pk_col in meta["pk_fields"]:
+            if pk_col not in pk or pk[pk_col] is None:
+                raise HTTPException(400, f"Primary key '{pk_col}' wajib diisi")
+            val, cast = _coerce_dynamic_cell(pk[pk_col], col_map[pk_col])
+            params.append(val)
+            where_parts.append(f"{_quote_ident(pk_col)} = ${len(params)}{cast}")
+
+    ident = _quote_ident(table)
     res = await state.pool.execute(
-        f"UPDATE device_settings SET {', '.join(set_parts)} WHERE device_id = ${len(params) - 1} AND key = ${len(params)}",
+        f"UPDATE {ident} SET {', '.join(set_parts)} WHERE {' AND '.join(where_parts)}",
         *params,
     )
     if res == "UPDATE 0":
-        raise HTTPException(404, f"Setting ({dev_id}, {s_key}) tidak ditemukan")
-    if s_key == "cfg" and isinstance(parsed_json, dict) and dev_id in state.devices:
-        state.devices[dev_id].cfg = parsed_json
-    return {"ok": True, "table": table, "pk": {"device_id": dev_id, "key": s_key}}
+        raise HTTPException(404, f"Baris pada tabel '{table}' tidak ditemukan")
+    return {"ok": True, "table": table, "pk": pk}
+
+
+async def _after_table_mutation(table: str):
+    if table == "devices":
+        existing = {
+            r["device_id"]
+            for r in await state.pool.fetch("SELECT device_id FROM devices")
+        } if await state.pool.fetchval("SELECT to_regclass('public.devices')") else set()
+        for dev_id in list(state.devices.keys()):
+            if dev_id not in existing:
+                del state.devices[dev_id]
+        await broadcast({"type": "device", "device_id": "*"})
+    elif table == "device_settings":
+        for dev_id, ds in state.devices.items():
+            ds.saved_cfg = await load_saved_cfg(dev_id)
+            ds.loaded_cfg = True
+
+
+@app.post("/api/db/sheet/delete")
+@app.delete("/api/db/sheet/rows")
+async def delete_sheet_rows(body: SheetDeleteReq):
+    """Hapus baris terpilih, seluruh hasil filter, atau kosongkan isi tabel."""
+    table = await _ensure_public_table(body.table)
+    ident = _quote_ident(table)
+    deleted = 0
+
+    if body.mode == "truncate":
+        try:
+            if body.reset_identity:
+                await state.pool.execute(f"TRUNCATE TABLE {ident} RESTART IDENTITY")
+            else:
+                await state.pool.execute(f"DELETE FROM {ident}")
+        except asyncpg.FeatureNotSupportedError:
+            await state.pool.execute(f"TRUNCATE TABLE {ident} RESTART IDENTITY CASCADE")
+        except asyncpg.ForeignKeyViolationError:
+            await state.pool.execute(f"TRUNCATE TABLE {ident} RESTART IDENTITY CASCADE")
+        await _after_table_mutation(table)
+        return {"ok": True, "table": table, "mode": "truncate", "deleted": None}
+
+    if body.mode == "filtered":
+        tables_meta, _ = await _list_public_tables()
+        existing_tables = {t["name"] for t in tables_meta}
+        dev_filter = (body.device_id or "").strip()
+        if dev_filter.lower() in ("", "all", "semua", "*"):
+            dev_filter = ""
+        else:
+            dev_filter = check_device_id(dev_filter)
+        dt_start = parse_date_param(body.start_date, is_end=False)
+        dt_end = parse_date_param(body.end_date, is_end=True)
+        search_q = (body.q or "").strip()
+
+        if table in SHEET_TABLES:
+            actual_cols = set(await _table_column_names(table))
+            where_sql, params = _build_core_where(
+                table, existing_tables, dev_filter, dt_start, dt_end, search_q, actual_cols
+            )
+            if table == "readings":
+                join_sql = "LEFT JOIN devices d ON d.device_id = r.device_id" if "devices" in existing_tables else ""
+                sql = f"DELETE FROM readings WHERE id IN (SELECT r.id FROM readings r {join_sql} {where_sql})"
+            elif table == "events":
+                join_sql = "LEFT JOIN devices d ON d.device_id = e.device_id" if "devices" in existing_tables else ""
+                sql = f"DELETE FROM events WHERE id IN (SELECT e.id FROM events e {join_sql} {where_sql})"
+            else:
+                sql = f"DELETE FROM {ident} {where_sql}"
+        else:
+            meta = await _dynamic_table_meta(table)
+            where_sql, params = _build_dynamic_where(meta, dev_filter, dt_start, dt_end, search_q)
+            sql = f"DELETE FROM {ident} {where_sql}"
+
+        res = await state.pool.execute(sql, *params)
+        deleted = _parse_pg_delete_count(res)
+        await _after_table_mutation(table)
+        return {"ok": True, "table": table, "mode": "filtered", "deleted": deleted}
+
+    # mode == "pks"
+    pks = body.pks or []
+    if not pks:
+        raise HTTPException(400, "Pilih minimal 1 baris untuk dihapus")
+
+    if table in ("readings", "events"):
+        ids = []
+        for pk in pks:
+            row_id = _parse_int_cell(pk.get("id"), "id", lo=1)
+            if row_id is not None:
+                ids.append(row_id)
+        if not ids:
+            raise HTTPException(400, "Primary key 'id' tidak valid")
+        res = await state.pool.execute(f"DELETE FROM {ident} WHERE id = ANY($1::bigint[])", ids)
+        deleted = _parse_pg_delete_count(res)
+
+    elif table == "devices":
+        dev_ids = [check_device_id(str(pk.get("device_id") or "")) for pk in pks]
+        res = await state.pool.execute("DELETE FROM devices WHERE device_id = ANY($1::text[])", dev_ids)
+        deleted = _parse_pg_delete_count(res)
+
+    elif table == "device_settings":
+        dev_ids = []
+        keys = []
+        for pk in pks:
+            dev_ids.append(check_device_id(str(pk.get("device_id") or "")))
+            s_key = str(pk.get("key") or "").strip()
+            if not s_key:
+                raise HTTPException(400, "Primary key 'key' wajib diisi")
+            keys.append(s_key)
+        res = await state.pool.execute(
+            "DELETE FROM device_settings WHERE (device_id, key) IN (SELECT * FROM unnest($1::text[], $2::text[]))",
+            dev_ids, keys,
+        )
+        deleted = _parse_pg_delete_count(res)
+
+    elif table == "settings":
+        keys = []
+        for pk in pks:
+            s_key = str(pk.get("key") or "").strip()
+            if not s_key:
+                raise HTTPException(400, "Primary key 'key' wajib diisi")
+            keys.append(s_key)
+        res = await state.pool.execute("DELETE FROM settings WHERE key = ANY($1::text[])", keys)
+        deleted = _parse_pg_delete_count(res)
+
+    else:
+        meta = await _dynamic_table_meta(table)
+        col_map = {c["key"]: c for c in meta["columns"]}
+        async with state.pool.acquire() as conn, conn.transaction():
+            for pk in pks:
+                if meta["uses_ctid"]:
+                    ctid_val = str(pk.get("__ctid") or "").strip()
+                    if not ctid_val:
+                        raise HTTPException(400, "Identifier '__ctid' wajib diisi")
+                    res = await conn.execute(f"DELETE FROM {ident} WHERE ctid = $1::text::tid", ctid_val)
+                else:
+                    where_parts = []
+                    params: list[Any] = []
+                    for pk_col in meta["pk_fields"]:
+                        if pk_col not in pk or pk[pk_col] is None:
+                            raise HTTPException(400, f"Primary key '{pk_col}' wajib diisi")
+                        val, cast = _coerce_dynamic_cell(pk[pk_col], col_map[pk_col])
+                        params.append(val)
+                        where_parts.append(f"{_quote_ident(pk_col)} = ${len(params)}{cast}")
+                    res = await conn.execute(f"DELETE FROM {ident} WHERE {' AND '.join(where_parts)}", *params)
+                deleted += _parse_pg_delete_count(res)
+
+    await _after_table_mutation(table)
+    return {"ok": True, "table": table, "mode": "pks", "deleted": deleted}
+
+
+@app.delete("/api/db/tables/{table_name}")
+async def drop_db_table(table_name: str):
+    """Hapus (DROP TABLE) tabel PostgreSQL mana pun yang dipilih pengguna."""
+    table = await _ensure_public_table(table_name)
+    ident = _quote_ident(table)
+    await state.pool.execute(f"DROP TABLE IF EXISTS {ident} CASCADE")
+    if table == "devices":
+        state.devices.clear()
+        await broadcast({"type": "device", "device_id": "*"})
+    elif table == "device_settings":
+        for ds in state.devices.values():
+            ds.saved_cfg = {}
+            ds.loaded_cfg = True
+    log.info("Tabel '%s' dihapus permanen (DROP TABLE)", table)
+    return {"ok": True, "dropped": table}
+
+
+async def _resolve_db_column(table: str, column_key: str) -> dict:
+    """Cari nama kolom PostgreSQL asli, status PK, dan nullable untuk tabel inti atau kustom."""
+    raw = (column_key or "").strip()
+    if not raw:
+        raise HTTPException(400, "Nama kolom wajib diisi")
+
+    col_rows = await state.pool.fetch(
+        """SELECT column_name, is_nullable
+           FROM information_schema.columns
+           WHERE table_schema = 'public' AND table_name = $1
+           ORDER BY ordinal_position""",
+        table,
+    )
+    actual_map = {r["column_name"]: (r["is_nullable"] == "YES") for r in col_rows}
+
+    pk_rows = await state.pool.fetch(
+        """SELECT a.attname AS column_name
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+           WHERE n.nspname = 'public' AND c.relname = $1 AND i.indisprimary""",
+        table,
+    )
+    pk_cols = {r["column_name"] for r in pk_rows}
+
+    db_col = raw
+    label = raw
+    if table in SHEET_TABLES:
+        spec = SHEET_TABLES[table]
+        pk_cols |= set(spec["pk_fields"])
+        match = next((c for c in spec["columns"] if c["key"] == raw or c["db_col"] == raw), None)
+        if match:
+            if not match["db_col"]:
+                raise HTTPException(400, f"Kolom '{match['label']}' adalah kolom gabungan tampilan (bukan kolom tabel {table})")
+            db_col = match["db_col"]
+            label = match["label"]
+
+    if db_col not in actual_map:
+        raise HTTPException(404, f"Kolom '{db_col}' tidak ditemukan pada tabel '{table}'")
+    return {
+        "db_col": db_col,
+        "label": label,
+        "is_pk": db_col in pk_cols,
+        "nullable": actual_map[db_col],
+        "total_cols": len(actual_map),
+    }
+
+
+@app.post("/api/db/sheet/column/delete")
+async def delete_sheet_column(body: SheetColumnDeleteReq):
+    """Kosongkan nilai kolom (SET NULL) atau hapus kolom permanen (DROP COLUMN)."""
+    table = await _ensure_public_table(body.table)
+    info = await _resolve_db_column(table, body.column)
+    db_col = info["db_col"]
+    if info["is_pk"]:
+        raise HTTPException(400, f"Kolom Primary Key '{db_col}' tidak boleh dihapus atau dikosongkan")
+
+    ident = _quote_ident(table)
+    col_ident = _quote_ident(db_col)
+
+    if body.mode == "drop":
+        if info["total_cols"] <= 1:
+            raise HTTPException(400, f"Tabel '{table}' hanya memiliki 1 kolom; hapus tabel jika ingin menghapusnya")
+        await state.pool.execute(f"ALTER TABLE {ident} DROP COLUMN IF EXISTS {col_ident} CASCADE")
+        await _after_table_mutation(table)
+        log.info("Kolom '%s.%s' dihapus permanen (DROP COLUMN)", table, db_col)
+        return {"ok": True, "table": table, "column": db_col, "mode": "drop"}
+
+    # mode == "clear": isi kolom menjadi NULL
+    if not info["nullable"]:
+        await state.pool.execute(f"ALTER TABLE {ident} ALTER COLUMN {col_ident} DROP NOT NULL")
+
+    if body.scope == "all":
+        res = await state.pool.execute(f"UPDATE {ident} SET {col_ident} = NULL WHERE {col_ident} IS NOT NULL")
+        cleared = _parse_pg_delete_count(res)
+        await _after_table_mutation(table)
+        return {"ok": True, "table": table, "column": db_col, "mode": "clear", "scope": "all", "updated": cleared}
+
+    if body.scope == "filtered":
+        tables_meta, _ = await _list_public_tables()
+        existing_tables = {t["name"] for t in tables_meta}
+        dev_filter = (body.device_id or "").strip()
+        if dev_filter.lower() in ("", "all", "semua", "*"):
+            dev_filter = ""
+        else:
+            dev_filter = check_device_id(dev_filter)
+        dt_start = parse_date_param(body.start_date, is_end=False)
+        dt_end = parse_date_param(body.end_date, is_end=True)
+        search_q = (body.q or "").strip()
+
+        if table in SHEET_TABLES:
+            actual_cols = set(await _table_column_names(table))
+            where_sql, params = _build_core_where(
+                table, existing_tables, dev_filter, dt_start, dt_end, search_q, actual_cols
+            )
+            if table == "readings":
+                join_sql = "LEFT JOIN devices d ON d.device_id = r.device_id" if "devices" in existing_tables else ""
+                sql = f"UPDATE readings SET {col_ident} = NULL WHERE id IN (SELECT r.id FROM readings r {join_sql} {where_sql})"
+            elif table == "events":
+                join_sql = "LEFT JOIN devices d ON d.device_id = e.device_id" if "devices" in existing_tables else ""
+                sql = f"UPDATE events SET {col_ident} = NULL WHERE id IN (SELECT e.id FROM events e {join_sql} {where_sql})"
+            else:
+                sql = f"UPDATE {ident} SET {col_ident} = NULL {where_sql}"
+        else:
+            meta = await _dynamic_table_meta(table)
+            where_sql, params = _build_dynamic_where(meta, dev_filter, dt_start, dt_end, search_q)
+            sql = f"UPDATE {ident} SET {col_ident} = NULL {where_sql}"
+
+        res = await state.pool.execute(sql, *params)
+        cleared = _parse_pg_delete_count(res)
+        await _after_table_mutation(table)
+        return {"ok": True, "table": table, "column": db_col, "mode": "clear", "scope": "filtered", "updated": cleared}
+
+    # scope == "pks"
+    pks = body.pks or []
+    if not pks:
+        raise HTTPException(400, "Pilih minimal 1 baris untuk mengosongkan kolom")
+
+    cleared = 0
+    if table in ("readings", "events"):
+        ids = [i for i in (_parse_int_cell(pk.get("id"), "id", lo=1) for pk in pks) if i is not None]
+        if not ids:
+            raise HTTPException(400, "Primary key 'id' tidak valid")
+        res = await state.pool.execute(f"UPDATE {ident} SET {col_ident} = NULL WHERE id = ANY($1::bigint[])", ids)
+        cleared = _parse_pg_delete_count(res)
+    elif table == "devices":
+        dev_ids = [check_device_id(str(pk.get("device_id") or "")) for pk in pks]
+        res = await state.pool.execute(f"UPDATE devices SET {col_ident} = NULL WHERE device_id = ANY($1::text[])", dev_ids)
+        cleared = _parse_pg_delete_count(res)
+    elif table == "device_settings":
+        dev_ids = [check_device_id(str(pk.get("device_id") or "")) for pk in pks]
+        keys = [str(pk.get("key") or "").strip() for pk in pks]
+        if any(not k for k in keys):
+            raise HTTPException(400, "Primary key 'key' wajib diisi")
+        res = await state.pool.execute(
+            f"UPDATE device_settings SET {col_ident} = NULL WHERE (device_id, key) IN (SELECT * FROM unnest($1::text[], $2::text[]))",
+            dev_ids, keys,
+        )
+        cleared = _parse_pg_delete_count(res)
+    elif table == "settings":
+        keys = [str(pk.get("key") or "").strip() for pk in pks]
+        if any(not k for k in keys):
+            raise HTTPException(400, "Primary key 'key' wajib diisi")
+        res = await state.pool.execute(f"UPDATE settings SET {col_ident} = NULL WHERE key = ANY($1::text[])", keys)
+        cleared = _parse_pg_delete_count(res)
+    else:
+        meta = await _dynamic_table_meta(table)
+        col_map = {c["key"]: c for c in meta["columns"]}
+        async with state.pool.acquire() as conn, conn.transaction():
+            for pk in pks:
+                if meta["uses_ctid"]:
+                    ctid_val = str(pk.get("__ctid") or "").strip()
+                    if not ctid_val:
+                        raise HTTPException(400, "Identifier '__ctid' wajib diisi")
+                    res = await conn.execute(f"UPDATE {ident} SET {col_ident} = NULL WHERE ctid = $1::text::tid", ctid_val)
+                else:
+                    where_parts = []
+                    params: list[Any] = []
+                    for pk_col in meta["pk_fields"]:
+                        if pk_col not in pk or pk[pk_col] is None:
+                            raise HTTPException(400, f"Primary key '{pk_col}' wajib diisi")
+                        val, cast = _coerce_dynamic_cell(pk[pk_col], col_map[pk_col])
+                        params.append(val)
+                        where_parts.append(f"{_quote_ident(pk_col)} = ${len(params)}{cast}")
+                    res = await conn.execute(f"UPDATE {ident} SET {col_ident} = NULL WHERE {' AND '.join(where_parts)}", *params)
+                cleared += _parse_pg_delete_count(res)
+
+    await _after_table_mutation(table)
+    return {"ok": True, "table": table, "column": db_col, "mode": "clear", "scope": "pks", "updated": cleared}
+
+
+@app.delete("/api/db/tables/{table_name}/columns/{column_name}")
+async def drop_db_column(table_name: str, column_name: str):
+    """Hapus kolom (DROP COLUMN) dari tabel PostgreSQL mana pun."""
+    return await delete_sheet_column(SheetColumnDeleteReq(table=table_name, column=column_name, mode="drop"))
+
+
+@app.post("/api/db/wipe")
+async def wipe_database(body: DbWipeReq):
+    """Kosongkan seluruh tabel atau hapus semua tabel di database (dengan konfirmasi)."""
+    db_name = await state.pool.fetchval("SELECT current_database()")
+    conf = (body.confirm or "").strip()
+    if conf.upper() != "HAPUS SEMUA" and conf != db_name:
+        raise HTTPException(400, f"Konfirmasi tidak cocok. Ketik 'HAPUS SEMUA' atau '{db_name}'")
+
+    tables, _ = await _list_public_tables()
+    names = [t["name"] for t in tables]
+    if not names:
+        return {"ok": True, "mode": body.mode, "affected": []}
+
+    if body.mode == "drop_all":
+        for name in names:
+            await state.pool.execute(f"DROP TABLE IF EXISTS {_quote_ident(name)} CASCADE")
+        state.devices.clear()
+        await broadcast({"type": "device", "device_id": "*"})
+        log.warning("Seluruh tabel database dihapus permanen (%d tabel): %s", len(names), ", ".join(names))
+        return {"ok": True, "mode": "drop_all", "affected": names}
+
+    # truncate_all
+    joined = ", ".join(_quote_ident(n) for n in names)
+    await state.pool.execute(f"TRUNCATE TABLE {joined} RESTART IDENTITY CASCADE")
+    state.devices.clear()
+    await broadcast({"type": "device", "device_id": "*"})
+    log.warning("Seluruh isi database dikosongkan (%d tabel): %s", len(names), ", ".join(names))
+    return {"ok": True, "mode": "truncate_all", "affected": names}
+
+
+@app.post("/api/db/tables/restore-core")
+async def restore_core_tables():
+    """Buat ulang tabel inti sistem (dan kolom inti yang terhapus) tanpa menimpa data lain."""
+    await state.pool.execute(SCHEMA)
+    core_col_alterations = """
+    ALTER TABLE devices ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+    ALTER TABLE devices ADD COLUMN IF NOT EXISTS location TEXT;
+    ALTER TABLE devices ADD COLUMN IF NOT EXISTS pairing_hash TEXT;
+    ALTER TABLE devices ADD COLUMN IF NOT EXISTS auth_token TEXT;
+    ALTER TABLE devices ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE;
+    ALTER TABLE devices ADD COLUMN IF NOT EXISTS firmware TEXT;
+    ALTER TABLE devices ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ;
+    ALTER TABLE devices ADD COLUMN IF NOT EXISTS last_rssi INT;
+    ALTER TABLE devices ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+    ALTER TABLE devices ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS device_id TEXT NOT NULL DEFAULT 'smartroom-01';
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS ts TIMESTAMPTZ NOT NULL DEFAULT now();
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS temperature REAL;
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS humidity REAL;
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS gas INT;
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS light INT;
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS sound BOOLEAN;
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS sound_value INT;
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS sound_db REAL;
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS motor1 SMALLINT;
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS motor2 SMALLINT;
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS relay1 BOOLEAN;
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS relay2 BOOLEAN;
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS mode TEXT;
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS dht_ok BOOLEAN;
+    ALTER TABLE readings ADD COLUMN IF NOT EXISTS comfort SMALLINT;
+
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS device_id TEXT;
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS ts TIMESTAMPTZ NOT NULL DEFAULT now();
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS kind TEXT;
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS message TEXT;
+
+    ALTER TABLE device_settings ADD COLUMN IF NOT EXISTS value JSONB NOT NULL DEFAULT '{}'::jsonb;
+    ALTER TABLE device_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT now();
+
+    ALTER TABLE settings ADD COLUMN IF NOT EXISTS value JSONB NOT NULL DEFAULT '{}'::jsonb;
+    ALTER TABLE settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT now();
+    """
+    await state.pool.execute(core_col_alterations)
+    await ensure_default_device()
+    await broadcast({"type": "device", "device_id": "*"})
+    tables, _ = await _list_public_tables()
+    return {"ok": True, "tables": [t["name"] for t in tables]}
 
 
 @app.get("/api/devices")
@@ -1638,20 +2830,53 @@ async def create_device(d: DeviceIn):
 
 @app.patch("/api/devices/{device_id}")
 async def update_device(device_id: str, p: DevicePatch):
+    """Edit data ruangan/perangkat (nama, lokasi, status aktif, token).
+
+    Endpoint ini dipakai modal "Edit Ruangan" di dashboard. Setiap perubahan
+    disimpan ke PostgreSQL lalu di-broadcast lewat WebSocket sehingga dashboard
+    lokal dan dashboard Vercel langsung sinkron tanpa reload.
+    """
     device_id = check_device_id(device_id)
     row = await state.pool.fetchrow("SELECT * FROM devices WHERE device_id=$1", device_id)
     if not row:
         raise HTTPException(404, "Perangkat tidak ditemukan")
-    name = p.name if p.name is not None else row["name"]
-    location = p.location if p.location is not None else row["location"]
+
+    base_name = p.name if p.name is not None else (row["name"] or device_id)
+    name = base_name.strip() or device_id
+    if len(name) > 80:
+        raise HTTPException(400, "Nama ruangan maksimal 80 karakter")
+
+    if p.location is not None:
+        location = str(p.location).strip() or None
+    else:
+        location = row["location"]
+    if location and len(location) > 120:
+        raise HTTPException(400, "Lokasi maksimal 120 karakter")
+
     enabled = p.enabled if p.enabled is not None else row["enabled"]
     raw_tok = (p.new_token or p.new_key or "").strip()
+    if raw_tok and len(raw_tok) < 8:
+        raise HTTPException(400, "Auth token minimal 8 karakter")
     auth_token = raw_tok if raw_tok else row["auth_token"]
     pairing_hash = hash_key(auth_token) if auth_token else row["pairing_hash"]
+
     await state.pool.execute(
         """UPDATE devices SET name=$2, location=$3, enabled=$4, pairing_hash=$5, auth_token=$6, updated_at=now()
            WHERE device_id=$1""",
         device_id, name, location, enabled, pairing_hash, auth_token)
+
+    changes = []
+    if name != (row["name"] or ""):
+        changes.append(f"nama ruangan '{row['name'] or device_id}' → '{name}'")
+    if location != row["location"]:
+        changes.append(f"lokasi '{row['location'] or '-'}' → '{location or '-'}'")
+    if bool(enabled) != bool(row["enabled"]):
+        changes.append("status perangkat " + ("diaktifkan" if enabled else "dinonaktifkan"))
+    if raw_tok and raw_tok != (row["auth_token"] or ""):
+        changes.append("auth token diperbarui")
+    if changes:
+        await add_event(device_id, "ruangan", "Data ruangan diperbarui: " + ", ".join(changes))
+
     result = {
         "device_id": device_id,
         "name": name,
@@ -1691,10 +2916,7 @@ async def latest(device_id: str = Query(DEFAULT_DEVICE_ID)):
     ds = get_device(device_id)
     if ds.latest:
         return ds.latest
-    last_row = await state.pool.fetchrow(
-        """SELECT extract(epoch FROM ts) as ts, temperature, humidity, gas, light, sound, sound_value,
-                  motor1, motor2, relay1, relay2, mode, dht_ok, comfort
-           FROM readings WHERE device_id=$1 ORDER BY ts DESC LIMIT 1""", device_id)
+    last_row = await _fetch_latest_reading_row(device_id)
     if last_row:
         return {
             "device_id": device_id,
@@ -1705,6 +2927,7 @@ async def latest(device_id: str = Query(DEFAULT_DEVICE_ID)):
             "light": last_row["light"],
             "sound": bool(last_row["sound"]),
             "sound_value": last_row["sound_value"],
+            "sound_db": float(last_row["sound_db"]) if last_row["sound_db"] is not None else adc_to_db(last_row["sound_value"]),
             "motor1": int(last_row["motor1"] or 0),
             "motor2": int(last_row["motor2"] or 0),
             "relay1": bool(last_row["relay1"]),
@@ -1756,39 +2979,69 @@ async def send_cmd(cmd: Cmd, device_id: str = Query(DEFAULT_DEVICE_ID)):
 async def history(minutes: int = Query(60, ge=1, le=60 * 24 * 30),
                   device_id: str = Query(DEFAULT_DEVICE_ID)):
     device_id = check_device_id(device_id)
+    cols = await _readings_cols()
+    if not cols or "device_id" not in cols or "ts" not in cols:
+        return []
     bucket = float(max(2, int(minutes * 60 / 500)))
+    sel = [
+        "extract(epoch FROM date_bin(make_interval(secs => $1), ts, TIMESTAMPTZ '2000-01-01')) AS ts",
+        "avg(temperature) AS t" if "temperature" in cols else "NULL::double precision AS t",
+        "avg(humidity) AS h" if "humidity" in cols else "NULL::double precision AS h",
+        "avg(gas) AS gas" if "gas" in cols else "NULL::double precision AS gas",
+        "avg(light) AS ldr" if "light" in cols else "NULL::double precision AS ldr",
+        "avg(sound_value) AS snd_val" if "sound_value" in cols else "NULL::double precision AS snd_val",
+        "avg(sound_db) AS snd_db" if "sound_db" in cols else "NULL::double precision AS snd_db",
+        "avg(comfort) AS comfort" if "comfort" in cols else "NULL::double precision AS comfort",
+    ]
     rows = await state.pool.fetch(
-        """SELECT extract(epoch FROM date_bin(make_interval(secs => $1), ts, TIMESTAMPTZ '2000-01-01')) AS ts,
-                  avg(temperature) AS t, avg(humidity) AS h, avg(gas) AS gas, avg(light) AS ldr,
-                  avg(sound_value) AS snd_val, avg(comfort) AS comfort
-           FROM readings
-           WHERE device_id = $3 AND ts > now() - make_interval(mins => $2)
-           GROUP BY 1 ORDER BY 1""", bucket, minutes, device_id)
+        f"""SELECT {', '.join(sel)}
+            FROM readings
+            WHERE device_id = $3 AND ts > now() - make_interval(mins => $2)
+            GROUP BY 1 ORDER BY 1""", bucket, minutes, device_id)
     r = lambda v, n=1: None if v is None else round(float(v), n)
     return [{"ts": float(x["ts"]), "t": r(x["t"]), "h": r(x["h"]), "gas": r(x["gas"], 0),
-             "ldr": r(x["ldr"], 0), "snd": r(x["snd_val"], 0), "comfort": r(x["comfort"], 0)} for x in rows]
+             "ldr": r(x["ldr"], 0), "snd": r(x["snd_val"], 0),
+             "snd_db": r(x["snd_db"]) if x["snd_db"] is not None else adc_to_db(x["snd_val"]),
+             "comfort": r(x["comfort"], 0)} for x in rows]
 
 
 @app.get("/api/readings")
 async def readings(limit: int = Query(100, ge=1, le=1000),
                    device_id: str = Query(DEFAULT_DEVICE_ID)):
     device_id = check_device_id(device_id)
+    cols = await _readings_cols()
+    if not cols or "device_id" not in cols or "ts" not in cols:
+        return []
+    parts = ["extract(epoch FROM ts) AS ts", "device_id"]
+    for cname in ("temperature", "humidity", "gas", "light", "sound", "sound_value",
+                  "sound_db", "motor1", "motor2", "relay1", "relay2", "mode", "comfort"):
+        parts.append(cname if cname in cols else f"NULL AS {cname}")
     rows = await state.pool.fetch(
-        """SELECT extract(epoch FROM ts) AS ts, device_id, temperature, humidity, gas, light, sound, sound_value,
-                  motor1, motor2, relay1, relay2, mode, comfort
-           FROM readings WHERE device_id = $2 ORDER BY ts DESC LIMIT $1""", limit, device_id)
+        f"SELECT {', '.join(parts)} FROM readings WHERE device_id = $2 ORDER BY ts DESC LIMIT $1",
+        limit, device_id)
     r1 = lambda v: None if v is None else round(float(v), 1)
     return [{**dict(x), "ts": float(x["ts"]), "temperature": r1(x["temperature"]),
-             "humidity": r1(x["humidity"])} for x in rows]
+             "humidity": r1(x["humidity"]),
+             "sound_db": r1(x["sound_db"]) if x["sound_db"] is not None else adc_to_db(x["sound_value"])}
+            for x in rows]
 
 
 @app.get("/api/events")
 async def events(limit: int = Query(50, ge=1, le=500),
                  device_id: str = Query(DEFAULT_DEVICE_ID)):
     device_id = check_device_id(device_id)
+    cols = set(await _table_column_names("events"))
+    if not cols or "device_id" not in cols or "ts" not in cols:
+        return []
+    parts = [
+        "extract(epoch FROM ts) AS ts",
+        "device_id",
+        "kind" if "kind" in cols else "NULL AS kind",
+        "message" if "message" in cols else "NULL AS message",
+    ]
     rows = await state.pool.fetch(
-        """SELECT extract(epoch FROM ts) AS ts, device_id, kind, message
-           FROM events WHERE device_id = $2 ORDER BY ts DESC LIMIT $1""", limit, device_id)
+        f"SELECT {', '.join(parts)} FROM events WHERE device_id = $2 ORDER BY ts DESC LIMIT $1",
+        limit, device_id)
     return [{"ts": float(x["ts"]), "device_id": x["device_id"],
              "kind": x["kind"], "message": x["message"]} for x in rows]
 
@@ -1850,24 +3103,33 @@ async def export_csv(
 
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
 
-    query = f"""
-        SELECT r.id, r.ts, r.device_id,
-               COALESCE(d.name, r.device_id) AS device_name,
-               COALESCE(d.location, '-') AS location,
-               r.temperature, r.humidity, r.dht_ok,
-               r.gas, r.light, r.sound, r.sound_value,
-               r.motor1, r.motor2, r.relay1, r.relay2,
-               r.mode, r.comfort
-        FROM readings r
-        LEFT JOIN devices d ON r.device_id = d.device_id
-        {where_sql}
-        ORDER BY r.ts ASC
-    """
-    rows = await state.pool.fetch(query, *params)
+    cols = await _readings_cols()
+    has_devices = bool(await state.pool.fetchval("SELECT to_regclass('public.devices')"))
+    if not cols or "ts" not in cols or "device_id" not in cols:
+        rows = []
+    else:
+        join_sql = "LEFT JOIN devices d ON r.device_id = d.device_id" if has_devices else ""
+        sel_name = "COALESCE(d.name, r.device_id) AS device_name" if has_devices else "r.device_id AS device_name"
+        sel_loc = "COALESCE(d.location, '-') AS location" if has_devices else "'-' AS location"
+        opt_cols = [
+            f"r.{c}" if c in cols else f"NULL AS {c}"
+            for c in ("temperature", "humidity", "dht_ok", "gas", "light", "sound",
+                      "sound_value", "sound_db", "motor1", "motor2", "relay1", "relay2", "mode", "comfort")
+        ]
+        query = f"""
+            SELECT r.id, r.ts, r.device_id, {sel_name}, {sel_loc}, {', '.join(opt_cols)}
+            FROM readings r
+            {join_sql}
+            {where_sql}
+            ORDER BY r.ts ASC
+        """
+        rows = await state.pool.fetch(query, *params)
 
     buf = io.StringIO()
     buf.write("\ufeff")  # UTF-8 BOM agar Microsoft Excel langsung membaca aksen & simbol (°C)
-    w = csv.writer(buf)
+    # Pakai titik koma agar Microsoft Excel berlocale Indonesia langsung
+    # memecah setiap kolom menjadi sel terpisah (koma dianggap desimal).
+    w = csv.writer(buf, delimiter=";")
 
     # Header CSV lengkap
     w.writerow([
@@ -1878,19 +3140,20 @@ async def export_csv(
         "Lokasi",
         "Suhu (°C)",
         "Kelembapan (%)",
-        "Status Sensor DHT",
-        "Gas MQ-2 (ADC)",
+        "Status Sensor BME280",
+        "Gas MQ-135",
         "Indikasi Gas",
-        "Cahaya LDR (ADC)",
+        "Cahaya",
         "Indikasi Cahaya",
-        "Suara CZN-15E (ADC)",
+        "Suara",
+        "Level Suara (dB relatif)",
         "Deteksi Suara",
         "PWM Kipas 1",
         "Status Kipas 1 (Suhu)",
         "PWM Kipas 2",
         "Status Kipas 2 (Lembap)",
-        "Relay 1 (Ventilasi Gas)",
-        "Relay 2 (Lampu)",
+        "Relay 1",
+        "Relay 2",
         "Mode Kontrol",
         "Skor Kenyamanan",
         "Kategori Kenyamanan"
@@ -1918,6 +3181,8 @@ async def export_csv(
             ldr_ind = "-"
 
         snd_val = x["sound_value"] if x["sound_value"] is not None else ""
+        snd_db = x["sound_db"] if x["sound_db"] is not None else adc_to_db(x["sound_value"])
+        snd_db = "" if snd_db is None else f"{float(snd_db):.1f}"
         snd_ind = "Suara Terdeteksi" if x["sound"] else "Hening"
 
         m1 = int(x["motor1"] or 0)
@@ -1958,6 +3223,7 @@ async def export_csv(
             ldr_val,
             ldr_ind,
             snd_val,
+            snd_db,
             snd_ind,
             m1,
             m1_status,

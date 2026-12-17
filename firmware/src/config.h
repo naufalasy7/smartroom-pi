@@ -42,6 +42,10 @@
 // Atau jika lewat jaringan Tailscale VPN:
 // #define ZENOH_LOCATOR "tcp/100.94.76.81:7447"
 
+// ---- Kalibrasi sensor suara MAX4466 (dB relatif) ----
+// Level dB = 20*log10(ADC peak-to-peak) + offset, dibatasi 0..120 dB.
+#define SOUND_DB_OFFSET 0.0f
+
 // ---- Topic dibentuk otomatis di main.cpp (tidak perlu diubah manual) ----
 // Data : <TOPIC_PREFIX>/<DEVICE_ID>/data
 // Cmd  : <TOPIC_PREFIX>/<DEVICE_ID>/cmd
