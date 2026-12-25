@@ -1,0 +1,203 @@
+SMART ROOM COMFORT MAPPING - DEPLOY LOKAL
+==========================================
+
+Dokumen ini untuk menjalankan backend, database, Zenoh router, website,
+dan simulator di komputer lokal. Perintah run.sh tidak boleh dijalankan
+dengan sudo/root.
+
+1. PERSIAPAN SISTEM
+--------------------
+
+Ubuntu/Debian/Raspberry Pi OS 64-bit membutuhkan paket berikut:
+
+    sudo apt update
+    sudo apt install -y zenoh postgresql python3-venv curl iproute2
+
+Jika perangkat memakai Tailscale, pastikan daemon aktif dan perangkat sudah
+login ke tailnet:
+
+    sudo systemctl enable --now tailscaled
+    sudo tailscale status
+
+2. KONFIGURASI
+--------------
+
+Edit config.env sebelum dipakai bersama perangkat IoT:
+
+    PAIRING_KEY=ganti_dengan_kunci_rahasia
+    DEVICE_KEY=ganti_dengan_kunci_rahasia
+    DB_PASSWORD=ganti_dengan_password_database
+
+Untuk percobaan lokal, konfigurasi default sudah memakai:
+
+    HTTP_PORT=8080
+    ZENOH_PORT=7447
+    DB_PORT=5433
+    TOPIC_PREFIX=smartroom
+
+3. MENYALAKAN DEPLOYMENT LOKAL
+-------------------------------
+
+Dari root project:
+
+    chmod +x run.sh
+    ./run.sh start
+    ./run.sh status
+
+Perintah start di atas juga menjalankan PostgreSQL project secara otomatis.
+Database tidak memakai cluster PostgreSQL sistem pada port 5432. Konfigurasi
+project memakai:
+
+    Host database : 127.0.0.1
+    Port          : 5433
+    Database      : smartroom
+    User          : smartroom
+    Data          : database/data/
+
+Pembuatan cluster, user, database, tabel, dan migrasi dilakukan oleh backend
+saat service pertama kali hidup. Jangan menjalankan PostgreSQL project sebagai
+root. Untuk memeriksa database:
+
+    ./run.sh status
+    ./rundatabase.sh --once -n 20
+    ./run.sh db
+
+Jika PostgreSQL gagal start, cek log:
+
+    tail -n 100 logs/postgres.log
+
+Analisis otomatis dashboard memakai Ollama lokal. Pasang Ollama satu kali
+sesuai arsitektur host, lalu unduh model ringan 1.5B:
+
+    curl -fsSL https://ollama.com/install.sh | sh
+    ollama pull qwen2.5:1.5b
+    curl -s http://127.0.0.1:11434/api/tags
+
+Jika service Ollama belum otomatis hidup:
+
+    ollama serve
+
+Konfigurasi di config.env:
+
+    OLLAMA_ENABLED=true
+    OLLAMA_URL=http://127.0.0.1:11434
+    OLLAMA_MODEL=qwen2.5:1.5b
+    OLLAMA_INTERVAL=30
+
+Analisis berjalan otomatis setelah data sensor masuk, maksimal sekali tiap 30
+detik per perangkat. Tidak ada input manual dari pengguna dan Ollama tidak
+mengirim perintah aktuator; hasilnya hanya saran keselamatan/perilaku.
+
+Untuk menguji tanpa ESP32, jalankan simulator:
+
+    ./run.sh simulate-all
+
+Perintah berhenti:
+
+    ./run.sh stop-sim
+    ./run.sh stop
+
+4. URL AKSES
+------------
+
+Pada Raspberry Pi 4 4GB (host ini):
+
+    Lokal host : http://127.0.0.1:8080
+    LAN        : http://10.219.1.244:8080
+    Tailscale  : http://100.94.76.81:8080
+    MagicDNS   : http://gopalzzserver01.tail836331.ts.net:8080
+    Cloudflare : URL aktif ada di logs/tunnel_url.txt (cek: ./run.sh tunnel url)
+
+Alamat LAN dapat berubah. Cek ulang dengan:
+
+    hostname -I
+    tailscale ip -4
+
+Website dan API listen pada 0.0.0.0:8080, sehingga dapat diakses dari LAN
+atau alamat Tailscale selama firewall/ACL mengizinkan.
+
+Zenoh untuk perangkat IoT:
+
+    LAN       : tcp/10.219.1.244:7447
+    Tailscale : tcp/100.94.76.81:7447
+
+Gunakan alamat LAN jika ESP32 berada pada Wi-Fi/LAN yang sama. Gunakan alamat
+Tailscale jika ESP32 atau gateway IoT dapat menjangkau tailnet.
+
+Cloudflare Quick Tunnel:
+
+    ./run.sh tunnel start     # nyalakan + tulis URL ke logs/tunnel_url.txt
+    ./run.sh tunnel url       # cetak URL publik https://*.trycloudflare.com
+    ./run.sh tunnel stop      # hentikan tunnel
+
+Catatan Raspberry Pi 4 4GB:
+- Analisis Ollama (qwen2.5:1.5b) dinonaktifkan di config.env karena pada RAM
+  4GB inference >120 detik dan memicu swap. Aktifkan hanya jika RAM lega.
+- `./run.sh autostart` memasang dua service systemd: smartroom.service dan
+  smartroom-tunnel.service (tunnel Cloudflare ikut hidup saat boot).
+- Tailscale Serve (HTTPS) memerlukan aktivasi fitur Serve di admin console
+  Tailscale; tanpa itu akses Tailscale tetap via http://100.94.76.81:8080.
+
+5. HTTPS INTERNAL TAILSCALE (OPSIONAL)
+---------------------------------------
+
+Setelah website lokal hidup, expose dashboard secara HTTPS di tailnet:
+
+    tailscale serve --bg 8080
+    tailscale serve status
+
+URL yang ditampilkan Tailscale hanya dapat dibuka oleh perangkat di tailnet.
+Untuk menghapus konfigurasi Serve:
+
+    tailscale serve reset
+
+6. CEK API
+----------
+
+    curl -s http://127.0.0.1:8080/api/devices
+    curl -s 'http://127.0.0.1:8080/api/status?device_id=smartroom-01'
+    curl -s 'http://127.0.0.1:8080/api/latest?device_id=smartroom-01'
+
+Jika simulator aktif, perangkat akan muncul otomatis:
+
+    ./run.sh devices
+
+Log deployment:
+
+    ./run.sh logs
+
+7. AUTOSTART SAAT BOOT (OPSIONAL)
+----------------------------------
+
+Setelah deployment lokal sudah teruji:
+
+    ./run.sh autostart
+
+Matikan autostart:
+
+    ./run.sh no-autostart
+
+8. HUBUNGKAN ESP32
+------------------
+
+Isi firmware/src/config.h dengan DEVICE_ID dan token hasil pairing. Untuk
+percobaan pertama, gunakan:
+
+    #define ZENOH_LOCATOR "tcp/192.168.0.103:7447"
+
+atau gunakan alamat Tailscale:
+
+    #define ZENOH_LOCATOR "tcp/100.110.169.22:7447"
+
+Detail nama topic, payload, dan contoh publish/subscribe ada di
+README_TOPICS.txt.
+Panduan koneksi ESP32 lengkap ada di README_IOT_CONNECT.txt.
+
+CATATAN KEAMANAN
+----------------
+
+- Jangan menjalankan ./run.sh dengan sudo.
+- Ganti PAIRING_KEY, DEVICE_KEY, dan DB_PASSWORD sebelum deployment nyata.
+- Jangan membuka port 5433 ke internet.
+- Batasi port Zenoh 7447 ke LAN/tailnet melalui firewall.
+- Gunakan token unik per perangkat untuk mode produksi.

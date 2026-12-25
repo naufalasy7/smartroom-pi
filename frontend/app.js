@@ -8,7 +8,7 @@
   const DEF = { temp: 30, hum: 75, gas: 1800, ldr: 1500, snd: 1800, sp1: 180, sp2: 180 };
   const ZONE = { t: [23, 27], h: [40, 60] };
   const FACTORS = [['temp', 'Suhu'], ['hum', 'Kelembapan'], ['gas', 'Udara'], ['ldr', 'Cahaya'], ['snd', 'Suara']];
-  const st = { latest: null, online: false, ws: false, range: 60, cfgFilled: false, device: null, devices: [], apiBase: '', apiBaseSource: '', apiBaseLocked: false };
+  const st = { latest: null, analysis: null, analysisLoading: false, controlMode: null, online: false, ws: false, range: 60, cfgFilled: false, device: null, devices: [], apiBase: '', apiBaseSource: '', apiBaseLocked: false };
   const dbs = {
     data: null, timer: null, interval: 3000, loading: false, device: null,
     deviceIds: '', lastFetch: 0, frozen: false, frozenAt: '', customOpen: false,
@@ -182,7 +182,9 @@
     if (name === 'riwayat') loadTable();
     if (name === 'dashboard') Object.values(charts).forEach(c => c.resize());
     if (name === 'kontrol') fillControls(true);
-    if (name === 'database') loadDatabase(true);
+    if (name === 'database') {
+      loadDatabase(true);
+    }
     if (name === 'pairing') {
       loadPairingTable();
       if ($('#p-id') && !$('#p-id').value) $('#p-id').value = generateDeviceId();
@@ -309,6 +311,7 @@
   }
 
   function resetView() {
+    st.analysis = null;
     ['temp', 'hum', 'gas', 'ldr', 'snd'].forEach(id => {
       const el = $('#tile-' + id);
       if (!el) return;
@@ -327,6 +330,7 @@
     $('#comfortLabel').textContent = 'Perangkat Offline (Nihil)';
     $('#comfortHint').textContent = 'Belum ada hardware ESP32 yang terhubung. Server aktif menunggu koneksi Wi-Fi alat.';
     $('#factors').innerHTML = '';
+    renderAnalysis(null);
     Object.values(charts).forEach(c => {
       if (c.data.labels) c.data.labels = [];
       c.data.datasets.forEach(s => (s.data = []));
@@ -339,13 +343,14 @@
     if (id === st.device) { fillDeviceSelect(); return; }
     st.device = id;
     try { localStorage.setItem('device', id); } catch (e) {}
-    st.latest = null; st.online = false; st.cfgFilled = false;
+    st.latest = null; st.analysis = null; st.controlMode = null; st.online = false; st.cfgFilled = false;
     fillDeviceSelect();
     resetView();
     setConn();
     updateExport();
     loadHistory();
     fetchLatest();
+    loadAnalysis();
     if (!$('#v-riwayat').hidden) loadTable();
   }
   $('#deviceSel').addEventListener('change', e => selectDevice(e.target.value));
@@ -469,6 +474,66 @@
     document.body.classList.toggle('offline', !st.online);
   }
 
+  function renderAnalysis(a) {
+    const status = $('#aiStatus');
+    const summary = $('#aiSummary');
+    const assessment = $('#aiAssessment');
+    const recommendations = $('#aiRecommendations');
+    const safety = $('#aiSafety');
+    const meta = $('#aiMeta');
+    if (!status || !summary || !assessment || !recommendations || !safety || !meta) return;
+    recommendations.innerHTML = '';
+    safety.textContent = '';
+    meta.textContent = '';
+    if (!a) {
+      status.textContent = 'Menunggu data';
+      status.className = 'chip off';
+      summary.textContent = 'Nyalakan perangkat atau simulator untuk mendapatkan analisis.';
+      assessment.textContent = '';
+      return;
+    }
+    if (a.enabled === false) {
+      status.textContent = 'Nonaktif';
+      status.className = 'chip off';
+      summary.textContent = a.message || 'Analisis LLM dinonaktifkan.';
+      assessment.textContent = '';
+      return;
+    }
+    if (!a.available) {
+      status.textContent = a.pending ? 'Menganalisis…' : 'LLM offline';
+      status.className = 'chip ' + (a.pending ? '' : 'warn');
+      summary.textContent = a.pending
+        ? 'Data sensor diterima. LLM sedang menyusun saran…'
+        : (a.message || 'LLM belum siap atau model belum diunduh.');
+      assessment.textContent = '';
+      meta.textContent = a.model ? `Model: ${a.model}` : '';
+      return;
+    }
+    const priority = String(a.priority || 'normal').toLowerCase();
+    status.textContent = 'Prioritas: ' + priority;
+    status.className = 'chip' + (priority === 'normal' ? '' : ' warn');
+    summary.textContent = a.summary || 'Tidak ada ringkasan.';
+    assessment.textContent = a.assessment || '';
+    const actions = Array.isArray(a.recommendations) ? a.recommendations : [];
+    recommendations.innerHTML = actions.map(x => `<li>${esc(x)}</li>`).join('');
+    safety.textContent = a.safety ? 'Catatan aman: ' + a.safety : '';
+    meta.textContent = `${a.model || 'LLM lokal'} · ${a.generated_at ? timeOf(a.generated_at, true) : 'baru saja'}`;
+  }
+
+  async function loadAnalysis() {
+    if (!st.device || st.analysisLoading) return;
+    st.analysisLoading = true;
+    try {
+      const a = await (await fetch(withDevice('/api/analysis'), { cache: 'no-store' })).json();
+      st.analysis = a;
+      renderAnalysis(a);
+    } catch (e) {
+      renderAnalysis({ available: false, message: 'Analisis belum dapat dimuat.' });
+    } finally {
+      st.analysisLoading = false;
+    }
+  }
+
   function onData(d) {
     scheduleDbRefresh();
     if (d.device_id) {
@@ -482,6 +547,10 @@
     }
     if (d.device_id && d.device_id !== st.device) return;
     st.latest = d; st.online = true;
+    if (!st.analysis || st.analysis.pending || st.analysis.message === 'Menunggu data sensor.') {
+      renderAnalysis({ enabled: true, pending: true, available: false });
+      loadAnalysis();
+    }
     const dev = deviceOf(d.device_id); if (dev) dev.online = true;
     setConn(); render(d); pushLive(d); fillControls(false);
     if (!$('#v-riwayat').hidden) scheduleTable();
@@ -540,6 +609,8 @@
         updateExport();
         const dev = deviceOf(st.device);
         st.online = !!(dev && dev.online);
+        st.analysis = dev && dev.analysis ? dev.analysis : null;
+        renderAnalysis(st.analysis);
         if (st.online && dev && dev.latest) {
           st.latest = dev.latest;
           render(dev.latest);
@@ -548,11 +619,19 @@
           st.latest = null;
           resetView();
         }
-        setConn(); loadHistory(); updateExport();
+        setConn(); loadHistory(); updateExport(); loadAnalysis();
         if (!$('#v-riwayat').hidden) loadTable();
         if (!$('#v-database').hidden) loadDatabase(true);
       }
       else if (m.type === 'data') onData(m.data);
+      else if (m.type === 'analysis') {
+        const dev = deviceOf(m.device_id);
+        if (dev) dev.analysis = m.analysis;
+        if (!m.device_id || m.device_id === st.device) {
+          st.analysis = m.analysis;
+          renderAnalysis(m.analysis);
+        }
+      }
       else if (m.type === 'presence') {
         scheduleDbRefresh();
         const dev = deviceOf(m.device_id); if (dev) dev.online = m.online;
@@ -795,6 +874,57 @@
     }
   }
 
+  function renderDbLogging(rec) {
+    const input = $('#dbLoggingInterval');
+    const status = $('#dbLoggingStatus');
+    if (input && document.activeElement !== input && rec.interval_sec != null) {
+      input.value = Number(rec.interval_sec);
+    }
+    if (status) {
+      const active = !!rec.enabled && rec.mode !== 'paused';
+      const interval = Number(rec.interval_sec || 2);
+      const saved = Number(rec.saved_count || 0);
+      status.textContent = active
+        ? `● Logging aktif untuk semua perangkat · 1 data/${interval} detik · ${saved} data tersimpan pada sesi ini`
+        : `○ Logging dijeda · interval tersimpan ${interval} detik · ${saved} data pada sesi terakhir`;
+    }
+  }
+
+  async function saveDbLogging(action) {
+    const input = $('#dbLoggingInterval');
+    const seconds = Number(input && input.value);
+    if (!Number.isFinite(seconds) || seconds < 0.5 || seconds > 86400) {
+      toast('Masukkan interval antara 0,5 sampai 86400 detik.', true);
+      if (input) input.focus();
+      return;
+    }
+    const buttons = ['#dbLoggingStart', '#dbLoggingPause'].map(s => $(s)).filter(Boolean);
+    buttons.forEach(b => { b.disabled = true; });
+    try {
+      // Pakai endpoint overview yang sudah tersedia di backend lama/hosting.
+      // Ini menghindari 404 bila route khusus /api/db/recording belum dipasang.
+      const params = new URLSearchParams({
+        limit: '1', recording_action: action, interval_sec: String(seconds),
+      });
+      const res = await fetch(apiUrl('/api/db/overview?' + params.toString()), {
+        method: 'GET', headers: { Accept: 'application/json' }, cache: 'no-store',
+      });
+      const result = await readJsonResponse(res);
+      const rec = result.recording || {};
+      const applied = Math.abs(Number(rec.interval_sec) - seconds) < 0.005 && rec.device_id === 'all' &&
+        (action === 'pause' ? (!rec.enabled || rec.mode === 'paused') : (rec.enabled && rec.mode === 'continuous'));
+      renderDbLogging(rec);
+      if (!applied) throw new Error('Backend aktif belum mendukung pengaturan logging. Perbarui/restart backend SmartRoom lalu muat ulang halaman.');
+      toast(action === 'pause'
+        ? 'Logging database dijeda.'
+        : `Logging semua perangkat aktif setiap ${seconds} detik.`);
+    } catch (err) {
+      toast('Gagal mengatur logging database: ' + err.message, true);
+    } finally {
+      buttons.forEach(b => { b.disabled = false; });
+    }
+  }
+
   function fillDbDeviceSelect(devices) {
     const sel = $('#dbDevSel');
     const rsel = $('#dbReadingsDev');
@@ -1012,6 +1142,7 @@
       const data = await r.json();
       dbs.data = data;
       dbs.lastFetch = Date.now();
+      if (data.recording) renderDbLogging(data.recording);
       renderDatabase(data);
     } catch (e) {
       setDbLive(false);
@@ -1249,6 +1380,8 @@
       else toast('Auto refresh database dimatikan');
     });
   }
+  if ($('#dbLoggingStart')) $('#dbLoggingStart').addEventListener('click', () => saveDbLogging('continuous'));
+  if ($('#dbLoggingPause')) $('#dbLoggingPause').addEventListener('click', () => saveDbLogging('pause'));
   if ($('#dbRefreshBtn')) {
     $('#dbRefreshBtn').addEventListener('click', () => {
       if (dbs.frozen) {
@@ -2403,10 +2536,12 @@
     } catch (e) { toast('Gagal mengirim: ' + e.message, true); }
   }
   const active = el => document.activeElement === el;
+  const withControlMode = payload => st.controlMode === 'manual' ? { mode: 'manual', ...payload } : payload;
 
   function fillControls(force) {
     const d = st.latest; if (!d || $('#v-kontrol').hidden) return;
     const manual = d.mode === 'manual';
+    if (d.mode === 'manual' || d.mode === 'auto') st.controlMode = d.mode;
     $$('#modeSeg button').forEach(b => b.classList.toggle('on', b.dataset.m === d.mode));
     $('#manual').disabled = !manual;
     if (!active($('#m1'))) { $('#m1').value = d.motor1; $('#o1').textContent = d.motor1; }
@@ -2425,6 +2560,7 @@
   $('#modeSeg').addEventListener('click', e => {
     const b = e.target.closest('button'); if (!b) return;
     const m = b.dataset.m;
+    st.controlMode = m;
     $$('#modeSeg button').forEach(x => x.classList.toggle('on', x === b));
     $('#manual').disabled = (m !== 'manual');
     const dm = $('#dashMode');
@@ -2439,9 +2575,9 @@
   const debounce = (k, fn) => { clearTimeout(deb[k]); deb[k] = setTimeout(fn, 250); };
   $('#m1').addEventListener('input', e => {
     $('#o1').textContent = e.target.value;
-    debounce('m1', () => sendCmd({ m1: +e.target.value }, 'Kecepatan diubah'));
+    debounce('m1', () => sendCmd(withControlMode({ m1: +e.target.value }), 'Kecepatan diubah'));
   });
-  ['r1', 'r2'].forEach(id => $('#' + id).addEventListener('change', e => sendCmd({ [id]: +e.target.checked }, 'Relay diubah')));
+  ['r1', 'r2'].forEach(id => $('#' + id).addEventListener('change', e => sendCmd(withControlMode({ [id]: +e.target.checked }), 'Relay diubah')));
   $('#cfgForm').addEventListener('submit', e => {
     e.preventDefault();
     const cfg = {};
@@ -3209,6 +3345,9 @@
     // Sinkronisasi ringan: jika WebSocket terputus (mis. tunnel restart),
     // daftar ruangan/perangkat tetap diperbarui secara berkala.
     setInterval(() => { if (!document.hidden) loadDevices(); }, 15000);
+    setInterval(() => {
+      if (st.device && st.online && !document.hidden && (!st.analysis || !st.analysis.available)) loadAnalysis();
+    }, 10000);
     addEventListener('visibilitychange', () => {
       if (!document.hidden) { loadDevices(); loadNetwork(); }
     });

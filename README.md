@@ -26,7 +26,14 @@ browser/HP ---> http://IP-RASPI:8080 ---> pilih perangkat di header <--------+
 - **Edit ruangan**: tombol **✏️ Edit** pada kartu perangkat / tabel / header untuk mengubah nama ruangan, lokasi, dan status aktif. Perubahan langsung disimpan ke PostgreSQL dan disinkronkan ke semua dashboard (lokal & Vercel) lewat WebSocket.
 - **Vercel auto-connect**: frontend statis di Vercel menemukan backend Raspberry Pi otomatis dari environment variable `SMARTROOM_API_BASE` (`/api/config`), sehingga dashboard Vercel dan Raspberry Pi memakai data yang sama.
 - **Simulator multi-alat**: `./run.sh simulate-all` menjalankan beberapa alat palsu sekaligus.
+- **Analisis dibantu LLM (Large Language Model)**: model bahasa lokal `qwen2.5:0.5b` membaca seluruh snapshot sensor otomatis dan menampilkan saran perilaku di Dashboard tanpa input manual.
 - **Kompatibel dengan data lama**: data tanpa `device_id` otomatis masuk ke `DEVICE_ID` default (`smartroom-01`).
+
+Dokumen operasional:
+
+- `DEPLOY_LOCAL.txt` — langkah deploy lokal, URL LAN/Tailscale, dan autostart.
+- `README_TOPICS.txt` — kontrak topic Zenoh, payload, pairing, dan contoh uji IoT.
+- `README_IOT_CONNECT.txt` — setup PostgreSQL, pairing token, konfigurasi ESP32, upload firmware, dan verifikasi data.
 
 ---
 

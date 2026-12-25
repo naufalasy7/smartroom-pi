@@ -134,6 +134,15 @@ main { max-width: 1280px; margin: 0 auto; padding: 24px clamp(16px, 3vw, 32px) 6
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 18px; }
 .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
 .card-head h2 { font-size: 16px; }
+.ai-card { margin-top: 16px; border-color: color-mix(in srgb, var(--c2) 30%, var(--line)); }
+.ai-card .card-head > div { display: grid; gap: 3px; }
+.ai-summary { margin: 0; font-size: 16px; font-weight: 700; }
+.ai-assessment { margin: 8px 0 0; }
+.ai-recommendations { margin: 10px 0 0; padding-left: 22px; display: grid; gap: 5px; font-size: 13px; }
+.ai-recommendations:empty { display: none; }
+.ai-safety { margin: 12px 0 0; padding: 9px 11px; border-radius: 9px; background: var(--surface-2); color: var(--muted); font-size: 12px; }
+.ai-safety:empty { display: none; }
+.ai-meta { display: block; margin-top: 10px; }
 .chart-box { position: relative; height: 260px; }
 .chart-box.tall { height: 100%; min-height: 300px; }
 .chart-box.short { height: 170px; }

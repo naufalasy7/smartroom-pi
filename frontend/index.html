@@ -77,6 +77,21 @@
       </article>
     </div>
 
+    <article class="card ai-card" id="aiAdvice" aria-live="polite">
+      <div class="card-head">
+        <div>
+          <h2>🤖 Analisis dibantu LLM (Large Language Model)</h2>
+          <span class="muted">Saran dibuat dari seluruh sensor dan status aktuator dengan bantuan model bahasa lokal, tanpa input manual.</span>
+        </div>
+        <span id="aiStatus" class="chip off">Menunggu data</span>
+      </div>
+      <p id="aiSummary" class="ai-summary">Nyalakan perangkat atau simulator untuk mendapatkan analisis.</p>
+      <p id="aiAssessment" class="muted ai-assessment"></p>
+      <ul id="aiRecommendations" class="ai-recommendations"></ul>
+      <p id="aiSafety" class="ai-safety"></p>
+      <small id="aiMeta" class="muted ai-meta"></small>
+    </article>
+
     <div class="tiles" id="tiles">
       <article class="tile" id="tile-temp">
         <span class="lbl">Suhu</span>
@@ -443,6 +458,24 @@
         <button type="button" id="dbWipeBtn" class="btn danger" title="Kosongkan semua isi database atau hapus seluruh tabel">💥 Hapus Seluruh DB</button>
       </div>
     </div>
+
+    <article class="card" id="dbLoggingCard" style="margin:0 0 18px; padding:16px 20px;">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap;">
+        <div>
+          <h2 style="margin:0 0 4px;">⏱️ Interval Logging Database</h2>
+          <p class="muted" style="margin:0;">Atur penyimpanan data untuk semua perangkat dan topik. Contoh: 5 detik menyimpan satu pembacaan tiap 5 detik.</p>
+          <small id="dbLoggingStatus" class="muted">Memuat status logging…</small>
+        </div>
+        <div style="display:flex; align-items:end; gap:10px; flex-wrap:wrap;">
+          <label class="db-refresh-label" for="dbLoggingInterval">
+            <span>Simpan setiap (detik)</span>
+            <input id="dbLoggingInterval" type="number" min="0.5" max="86400" step="0.5" value="2" inputmode="decimal" style="width:120px;">
+          </label>
+          <button type="button" id="dbLoggingStart" class="btn primary">▶ Mulai Logging Semua</button>
+          <button type="button" id="dbLoggingPause" class="btn">⏸ Jeda Logging</button>
+        </div>
+      </div>
+    </article>
 
     <div id="dbFrozenBar" class="db-frozen-bar" hidden>
       <div>
@@ -1107,6 +1140,6 @@
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="vendor/chart.umd.js"></script>
 <script src="backend-config.js?v=1"></script>
-<script src="app.js?v=4.3"></script>
+<script src="app.js?v=4.5"></script>
 </body>
 </html>

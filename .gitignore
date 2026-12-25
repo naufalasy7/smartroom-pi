@@ -9,4 +9,5 @@ config.env.backup
 *.dump
 *.sql.gz
 firmware/.pio/
+.ollama-local/
 .DS_Store

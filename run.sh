@@ -5,6 +5,7 @@
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export ROOT
 cd "$ROOT"
 set -a
 # shellcheck disable=SC1091
@@ -478,10 +479,19 @@ start_tunnel() {
   done
   if [[ -n "$url" ]]; then
     echo "$url" > "$LOG/tunnel_url.txt"
+    # Sinkronkan URL publik ke fallback statis frontend agar dashboard yang
+    # disajikan dari hosting statis selalu menunjuk ke tunnel aktif.
+    cat > "$ROOT/frontend/backend-config.js" <<EOF
+/**
+ * Konfigurasi backend statis (otomatis diperbarui oleh ./run.sh tunnel start).
+ * URL quick tunnel Cloudflare berubah setiap tunnel di-restart.
+ */
+window.SMARTROOM_API_BASE = '$url';
+EOF
     ok "Cloudflare Tunnel aktif: $url"
     echo "  Forward ke : http://127.0.0.1:$HTTP_PORT"
     echo "  Log        : $LOG/tunnel.log"
-    echo "  Vercel URL : masukkan $url di menu Server Backend (atau ?api=$url)"
+    echo "  Backend    : $url/api/status"
     echo "  Vercel ENV : SMARTROOM_API_BASE=$url (Settings > Environment Variables, lalu Redeploy)"
   else
     warn "Tunnel berjalan (PID $pid), namun URL belum muncul di $LOG/tunnel.log"
@@ -530,6 +540,7 @@ cmd_tunnel() {
 
 cmd_autostart() {
   local unit=/etc/systemd/system/smartroom.service
+  local tun=/etc/systemd/system/smartroom-tunnel.service
   sudo tee "$unit" >/dev/null <<EOF
 [Unit]
 Description=Smart Room Comfort Mapping (PostgreSQL + Zenoh + Web)
@@ -548,9 +559,27 @@ TimeoutStartSec=600
 [Install]
 WantedBy=multi-user.target
 EOF
+  sudo tee "$tun" >/dev/null <<EOF
+[Unit]
+Description=Smart Room Cloudflare Tunnel (quick tunnel ke port $HTTP_PORT)
+After=network-online.target smartroom.service
+Wants=network-online.target smartroom.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=$USER
+WorkingDirectory=$ROOT
+ExecStart=$ROOT/run.sh tunnel start
+ExecStop=$ROOT/run.sh tunnel stop
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target
+EOF
   sudo systemctl daemon-reload
-  sudo systemctl enable smartroom.service
-  ok "Autostart aktif: semua service jalan otomatis saat Raspi boot"
+  sudo systemctl enable smartroom.service smartroom-tunnel.service
+  ok "Autostart aktif: Smart Room + Cloudflare Tunnel jalan otomatis saat Raspi boot"
 }
 
 case "${1:-start}" in
@@ -574,6 +603,6 @@ case "${1:-start}" in
   db|psql|console) shift; exec "$ROOT/database/console.sh" "$@" ;;
   database|dbwatch|rundatabase) shift; exec "$ROOT/rundatabase.sh" "$@" ;;
   autostart)      cmd_autostart ;;
-  no-autostart)   sudo systemctl disable smartroom.service && ok "Autostart dimatikan" ;;
+  no-autostart)   sudo systemctl disable smartroom.service smartroom-tunnel.service && ok "Autostart dimatikan" ;;
   *) echo "Pemakaian: ./run.sh [start|stop|restart|status|db|database|bridge|tunnel [start|stop|restart|status|url|env|logs]|simulate [device-id]|simulate-all|stop-sim|devices|topics|pair <device-id> [nama] [lokasi]|logs|autostart|no-autostart]"; exit 1 ;;
 esac

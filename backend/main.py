@@ -25,6 +25,8 @@ import re
 import secrets
 import threading
 import time
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -115,6 +117,12 @@ OFFLINE_AFTER = 8.0  # detik tanpa data -> alat dianggap offline
 # dari ADC: dB = 20 * log10(ADC) + SOUND_DB_OFFSET. Ubah offset jika hasil
 # pengukuran lapangan perlu digeser agar mendekati sound level meter.
 SOUND_DB_OFFSET = float(env("SOUND_DB_OFFSET", "0") or 0)
+OLLAMA_ENABLED = _bool("OLLAMA_ENABLED", True)
+OLLAMA_URL = env("OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/")
+OLLAMA_MODEL = env("OLLAMA_MODEL", "qwen2.5:1.5b").strip()
+OLLAMA_INTERVAL = max(15.0, float(env("OLLAMA_INTERVAL", "30") or 30))
+OLLAMA_TIMEOUT = max(5.0, float(env("OLLAMA_TIMEOUT", "25") or 25))
+OLLAMA_MAX_TOKENS = max(80, int(env("OLLAMA_MAX_TOKENS", "180") or 180))
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
 
 DEVICE_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
@@ -279,6 +287,30 @@ class DeviceState:
         self.saved_cfg: dict = {}
         self.loaded_cfg = False
         self.last_resync = 0.0
+        self.saved_control: dict = {}
+        self.loaded_control = False
+        self.last_control_resync = 0.0
+        self.analysis = None
+        self.analysis_task = None
+        self.analysis_last_attempt = 0.0
+
+
+def default_recording_state() -> dict:
+    return {
+        "enabled": True,
+        "mode": "continuous",  # continuous | timed | paused
+        "interval_sec": max(0.5, float(STORE_INTERVAL or 2.0)),
+        "duration_sec": 60.0,
+        "device_id": "all",
+        "after_finish": "pause",  # pause | continuous
+        "session_id": None,
+        "session_label": "",
+        "started_at": None,
+        "ends_at": None,
+        "finished_at": None,
+        "saved_count": 0,
+        "updated_at": time.time(),
+    }
 
 
 class State:
@@ -289,9 +321,149 @@ class State:
     devices: dict = {}
     clients: set = set()
     stop = threading.Event()
+    recording: dict = default_recording_state()
+    recording_lock: Optional[asyncio.Lock] = None
 
 
 state = State()
+
+
+def _get_rec_lock() -> asyncio.Lock:
+    if state.recording_lock is None:
+        state.recording_lock = asyncio.Lock()
+    return state.recording_lock
+
+
+def _format_dur_id(sec: Optional[float]) -> str:
+    if sec is None:
+        return "0 dtk"
+    s = float(sec)
+    if s < 60:
+        return f"{int(s) if s.is_integer() else round(s, 1)} dtk"
+    if s < 3600:
+        m = int(s // 60)
+        rem = s - m * 60
+        if rem < 0.5:
+            return f"{m} mnt"
+        return f"{m} mnt {int(rem) if rem.is_integer() else round(rem, 1)} dtk"
+    h = int(s // 3600)
+    m = int((s % 3600) // 60)
+    return f"{h} jam" + (f" {m} mnt" if m else "")
+
+
+def recording_snapshot() -> dict:
+    now = time.time()
+    rec = dict(state.recording or default_recording_state())
+    mode = rec.get("mode") or "continuous"
+    enabled = bool(rec.get("enabled", True))
+    started_at = rec.get("started_at")
+    ends_at = rec.get("ends_at")
+    finished_at = rec.get("finished_at")
+    dur = float(rec.get("duration_sec") or 0.0)
+    if mode == "timed" and enabled and ends_at is not None:
+        remaining_sec = max(0.0, float(ends_at) - now)
+        elapsed_sec = max(0.0, min(dur, now - float(started_at or now))) if dur > 0 else max(0.0, now - float(started_at or now))
+    else:
+        remaining_sec = 0.0
+        if started_at is not None and finished_at is not None:
+            elapsed_sec = max(0.0, float(finished_at) - float(started_at))
+        elif started_at is not None and enabled:
+            elapsed_sec = max(0.0, now - float(started_at))
+        else:
+            elapsed_sec = 0.0
+    rec["remaining_sec"] = round(remaining_sec, 2)
+    rec["elapsed_sec"] = round(elapsed_sec, 2)
+    rec["server_time"] = now
+    rec["default_interval_sec"] = max(0.5, float(STORE_INTERVAL or 2.0))
+    return rec
+
+
+async def save_recording_settings():
+    if not state.pool:
+        raise RuntimeError("pool database belum siap; interval logging tidak tersimpan")
+    try:
+        await state.pool.execute(
+            """INSERT INTO settings(key, value, updated_at)
+               VALUES('recording', $1::jsonb, now())
+               ON CONFLICT (key) DO UPDATE
+               SET value = EXCLUDED.value, updated_at = now()""",
+            json.dumps(state.recording),
+        )
+    except Exception as e:
+        log.warning("gagal simpan pengaturan rekaman: %s", e)
+        raise RuntimeError(f"pengaturan logging gagal disimpan ke database: {e}") from e
+
+    # Pastikan UI hanya menerima sukses setelah nilai benar-benar tertulis.
+    saved_interval = await state.pool.fetchval(
+        "SELECT (value->>'interval_sec')::double precision FROM settings WHERE key='recording'"
+    )
+    if saved_interval is None or abs(float(saved_interval) - float(state.recording["interval_sec"])) > 0.001:
+        raise RuntimeError("verifikasi simpan interval logging gagal")
+
+
+async def _finalize_timed_recording(now: float) -> bool:
+    """Selesaikan sesi rekaman berdurasi bila waktunya sudah habis (harus memegang recording_lock)."""
+    rec = state.recording
+    if rec.get("mode") != "timed" or not rec.get("enabled") or rec.get("ends_at") is None:
+        return False
+    if now < float(rec["ends_at"]):
+        return False
+
+    saved = int(rec.get("saved_count") or 0)
+    dur = float(rec.get("duration_sec") or 0.0)
+    iv = float(rec.get("interval_sec") or STORE_INTERVAL or 2.0)
+    target = rec.get("device_id") or "all"
+    after = rec.get("after_finish") or "pause"
+    rec["finished_at"] = float(rec["ends_at"])
+    rec["updated_at"] = now
+    if after == "continuous":
+        rec["mode"] = "continuous"
+        rec["enabled"] = True
+        rec["ends_at"] = None
+    else:
+        rec["mode"] = "paused"
+        rec["enabled"] = False
+    await save_recording_settings()
+
+    ev_dev = target if target not in ("", "all") else DEFAULT_DEVICE_ID
+    suffix = "kembali ke mode kontinu" if after == "continuous" else "rekaman dijeda"
+    await add_event(
+        ev_dev,
+        "rekaman",
+        f"Sesi rekaman {_format_dur_id(dur)} selesai (1 data/{_format_dur_id(iv)}): {saved} data tersimpan ({suffix})",
+    )
+    await broadcast({"type": "recording", "recording": recording_snapshot()})
+    return True
+
+
+async def load_recording_settings():
+    base = default_recording_state()
+    try:
+        row = await state.pool.fetchrow("SELECT value FROM settings WHERE key='recording'")
+    except Exception as e:
+        log.warning("gagal muat pengaturan rekaman: %s", e)
+        raise RuntimeError(f"pengaturan logging tidak dapat dimuat dari database: {e}") from e
+    if row and row["value"] is not None:
+        raw = row["value"]
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                raw = {}
+        if isinstance(raw, dict):
+            base.update(raw)
+    base["interval_sec"] = max(0.5, min(86400.0, float(base.get("interval_sec") or STORE_INTERVAL or 2.0)))
+    base["duration_sec"] = max(1.0, min(604800.0, float(base.get("duration_sec") or 60.0)))
+    if base.get("mode") not in ("continuous", "timed", "paused"):
+        base["mode"] = "continuous"
+    if base.get("after_finish") not in ("pause", "continuous"):
+        base["after_finish"] = "pause"
+    state.recording = base
+    now = time.time()
+    async with _get_rec_lock():
+        if state.recording.get("mode") == "timed" and state.recording.get("enabled") and state.recording.get("ends_at") is not None:
+            if now >= float(state.recording["ends_at"]):
+                await _finalize_timed_recording(now)
 
 
 def get_device(device_id: str) -> DeviceState:
@@ -300,6 +472,256 @@ def get_device(device_id: str) -> DeviceState:
         ds = DeviceState(device_id)
         state.devices[device_id] = ds
     return ds
+
+
+def _analysis_snapshot(device_id: str, rec: dict, cfg: dict) -> dict:
+    return {
+        "device_id": device_id,
+        "temperature": rec.get("temperature"),
+        "humidity": rec.get("humidity"),
+        "gas": rec.get("gas"),
+        "light": rec.get("light"),
+        "sound": rec.get("sound"),
+        "sound_value": rec.get("sound_value"),
+        "sound_db": rec.get("sound_db"),
+        "motor1": rec.get("motor1"),
+        "motor2": rec.get("motor2"),
+        "relay1": rec.get("relay1"),
+        "relay2": rec.get("relay2"),
+        "mode": rec.get("mode"),
+        "comfort": rec.get("comfort"),
+        "factors": rec.get("factors") or {},
+        "cfg": cfg or {},
+        "uptime": rec.get("uptime"),
+        "rssi": rec.get("rssi"),
+    }
+
+
+def _num(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _rule_analysis(snapshot: dict) -> dict:
+    """Analisis deterministik dari ambang batas sensor.
+
+    Model lokal kecil (0.5B di Pi 4) sering salah membaca angka mentah dan
+    berhalusinasi. Karena itu ringkasan, penilaian, prioritas, dan pesan
+    keselamatan dihitung di sini; LLM lokal hanya dipakai untuk menyusun saran
+    singkat berbahasa Indonesia.
+    """
+    cfg = snapshot.get("cfg") or {}
+    temp, hum, gas, light = (_num(snapshot.get(k)) for k in ("temperature", "humidity", "gas", "light"))
+    temp_lim, hum_lim, gas_lim, light_lim = (_num(cfg.get(k)) for k in ("temp", "hum", "gas", "ldr"))
+    temp_high = temp is not None and temp_lim is not None and temp > temp_lim
+    hum_high = hum is not None and hum_lim is not None and hum > hum_lim
+    gas_high = gas is not None and gas_lim is not None and gas > gas_lim
+    light_low = light is not None and light_lim is not None and light < light_lim
+    sound_on = bool(snapshot.get("sound"))
+    comfort = snapshot.get("comfort")
+
+    parts = []
+    if temp is not None:
+        parts.append(f"suhu {temp:g} C {'melebihi batas' if temp_high else 'normal'}")
+    if hum is not None:
+        parts.append(f"kelembapan {hum:g} % {'melebihi batas' if hum_high else 'normal'}")
+    if gas is not None:
+        parts.append(f"gas MQ-135 {gas:g} ADC {'melebihi batas' if gas_high else 'normal'}")
+    if light is not None:
+        parts.append(f"cahaya {light:g} ADC {'redup' if light_low else 'terang'}")
+    parts.append("suara terdeteksi" if sound_on else "suasana tenang")
+    assessment = "Kondisi: " + ", ".join(parts) + "."
+
+    if gas_high:
+        priority = "darurat"
+        summary = f"Bahaya gas: MQ-135 {gas:g} ADC melebihi batas {gas_lim:g}."
+        safety = "Segera buka ventilasi, jauhi sumber gas, dan jangan menyalakan api atau listrik."
+    elif temp_high or hum_high:
+        priority = "perhatian"
+        issues = []
+        if temp_high:
+            issues.append("suhu melebihi batas")
+        if hum_high:
+            issues.append("kelembapan melebihi batas")
+        summary = "Ruangan perlu perhatian: " + " dan ".join(issues) + "."
+        safety = "Pastikan ventilasi dan kipas berfungsi, lalu pantau sensor secara berkala."
+    else:
+        priority = "normal"
+        if comfort is not None:
+            summary = f"Ruangan nyaman dengan skor kenyamanan {comfort}/100."
+        else:
+            summary = "Ruangan dalam kondisi normal."
+        safety = "Tidak ada bahaya signifikan; tetap pantau sensor secara berkala."
+
+    fallback = []
+    if gas_high:
+        fallback = [
+            "Buka ventilasi dan periksa sumber kebocoran gas.",
+            "Aktifkan relay ventilasi lewat mode manual bila perlu.",
+        ]
+    else:
+        if temp_high:
+            fallback.append("Nyalakan kipas atau ventilasi untuk menurunkan suhu ruangan.")
+        if hum_high:
+            fallback.append("Gunakan kipas atau dehumidifier untuk menurunkan kelembapan.")
+        if light_low:
+            fallback.append("Nyalakan lampu agar pencahayaan ruangan cukup.")
+        if sound_on:
+            fallback.append("Kurangi kebisingan atau pantau sumber suara.")
+        if not fallback:
+            fallback.append("Pertahankan pengaturan saat ini dan pantau sensor secara berkala.")
+
+    return {
+        "summary": summary[:500],
+        "assessment": assessment[:700],
+        "priority": priority,
+        "safety": safety[:400],
+        "fallback_recommendations": fallback[:2],
+    }
+
+
+def _parse_recommendations(text: str) -> list:
+    lines = []
+    seen = set()
+    action_re = re.compile(
+        r"^(nyalakan|matikan|buka|tutup|atur|pastikan|gunakan|pertahankan|kurangi|"
+        r"jaga|periksa|pantau|tingkatkan|aktifkan|nonaktifkan|hindari|bersihkan|"
+        r"pindahkan|letakkan|tambahkan|sebaiknya|disarankan|pasang)\b",
+        re.IGNORECASE,
+    )
+    for raw in (text or "").splitlines():
+        line = raw.replace("**", "").replace("__", "").replace("`", "")
+        line = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line)
+        line = re.sub(r"^\s*(?:saran|tips?|rekomendasi)\s*\d*\s*[:.)-]\s*", "", line, flags=re.IGNORECASE)
+        line = line.strip().strip('"').strip()
+        if len(line) < 8 or len(line) > 160 or ":" in line:
+            continue
+        low = line.lower()
+        if low.startswith(("berikut", "tentu", "oke", "baik,", "tentu,")) or "batas" in low:
+            continue
+        # Model 0.5B sering menghasilkan judul/daftar data atau kalimat ngawur.
+        # Tolak baris seperti itu agar backend memakai saran fallback yang benar.
+        if len(line.split()) > 14 or not action_re.match(line):
+            continue
+        if re.search(r"\b(anda|kamu|saya|kita)\b", low):
+            continue
+        if low in seen:
+            continue
+        seen.add(low)
+        lines.append(line[:240])
+        if len(lines) >= 2:
+            break
+    return lines
+
+
+def _ollama_generate(snapshot: dict) -> dict:
+    base = _rule_analysis(snapshot)
+    cfg = snapshot.get("cfg") or {}
+    sound_state = "terdeteksi" if snapshot.get("sound") else "tenang"
+    light = _num(snapshot.get("light"))
+    light_lim = _num(cfg.get("ldr"))
+    light_state = "redup" if (light is not None and light_lim is not None and light < light_lim) else "terang"
+    prompt = (
+        f"Data ruangan: suhu {snapshot.get('temperature')} C (batas {cfg.get('temp')}), "
+        f"kelembapan {snapshot.get('humidity')} % (batas {cfg.get('hum')}), "
+        f"gas MQ-135 {snapshot.get('gas')} ADC (batas {cfg.get('gas')}), "
+        f"cahaya {snapshot.get('light')} ADC ({light_state}, batas {cfg.get('ldr')}), "
+        f"suara {snapshot.get('sound_db')} dB ({sound_state}), "
+        f"mode {snapshot.get('mode')}, skor kenyamanan {snapshot.get('comfort')}/100. "
+        "Tulis 1 sampai 2 saran praktis singkat dalam bahasa Indonesia agar "
+        "ruangan lebih nyaman. Tiap saran diawali kata kerja (Nyalakan, Buka, "
+        "Atur, Pastikan, Kurangi), satu saran per baris, tanpa nomor, tanpa "
+        "judul, tanpa titik dua, tanpa markdown, maksimal 10 kata per saran. "
+        "Jangan mengubah aktuator langsung."
+    )
+    body = json.dumps({
+        "model": OLLAMA_MODEL,
+        "prompt": prompt,
+        "stream": False,
+        # Tetap muat model di RAM agar tidak reload dari SD card tiap siklus
+        # (interval 180 dtk), tetapi lepaskan setelah 5 menit tanpa data.
+        "keep_alive": "5m",
+        "options": {
+            "temperature": 0.2,
+            "num_predict": OLLAMA_MAX_TOKENS,
+            "num_ctx": 2048,
+            "stop": ["\n\n"],
+        },
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        f"{OLLAMA_URL}/api/generate",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=OLLAMA_TIMEOUT) as response:
+            response_body = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:240]
+        raise RuntimeError(f"LLM HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError("LLM tidak dapat dihubungi") from exc
+    recommendations = _parse_recommendations(response_body.get("response", ""))
+    return {
+        "summary": base["summary"],
+        "assessment": base["assessment"],
+        "recommendations": recommendations or base["fallback_recommendations"],
+        "priority": base["priority"],
+        "safety": base["safety"],
+    }
+
+
+# Serialisasi panggilan LLM antar perangkat agar antrean tidak menumpuk
+# dan memicu timeout di Raspberry Pi 4 4GB.
+_OLLAMA_LOCK = asyncio.Lock()
+
+
+async def _run_analysis(ds: DeviceState, snapshot: dict):
+    try:
+        async with _OLLAMA_LOCK:
+            result = await asyncio.to_thread(_ollama_generate, snapshot)
+        result.update({
+            "device_id": ds.device_id,
+            "model": OLLAMA_MODEL,
+            "generated_at": time.time(),
+            "available": True,
+        })
+        ds.analysis = result
+        await broadcast({"type": "analysis", "device_id": ds.device_id, "analysis": result})
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.warning("analisis LLM untuk %s gagal: %s", ds.device_id, exc)
+        result = {
+            "device_id": ds.device_id,
+            "model": OLLAMA_MODEL,
+            "generated_at": time.time(),
+            "available": False,
+            "message": "LLM belum siap atau model belum diunduh.",
+        }
+        ds.analysis = result
+        await broadcast({"type": "analysis", "device_id": ds.device_id, "analysis": result})
+    finally:
+        # Cooldown dihitung setelah analisis selesai agar LLM tidak
+        # langsung dipanggil lagi terus-menerus saat prosesnya lambat.
+        ds.analysis_last_attempt = time.monotonic()
+        ds.analysis_task = None
+
+
+def schedule_analysis(ds: DeviceState, rec: dict):
+    if not OLLAMA_ENABLED or not OLLAMA_MODEL:
+        return
+    now = time.monotonic()
+    if ds.analysis_task and not ds.analysis_task.done():
+        return
+    if now - ds.analysis_last_attempt < OLLAMA_INTERVAL:
+        return
+    ds.analysis_last_attempt = now
+    snapshot = _analysis_snapshot(ds.device_id, rec, ds.saved_cfg or rec.get("cfg") or {})
+    ds.analysis_task = asyncio.create_task(_run_analysis(ds, snapshot))
 
 
 async def broadcast(msg):
@@ -446,6 +868,18 @@ async def load_saved_cfg(device_id: str) -> dict:
         return {}
 
 
+async def load_saved_control(device_id: str) -> dict:
+    try:
+        row = await state.pool.fetchrow(
+            "SELECT value FROM device_settings WHERE device_id=$1 AND key='control'", device_id)
+    except asyncpg.UndefinedTableError:
+        return {}
+    if not row:
+        return {}
+    value = row["value"]
+    return value if isinstance(value, dict) else {}
+
+
 async def handle_data(device_id: str, d: dict, legacy: bool = False):
     now = time.time()
     key = d.get("key") or d.get("token") or d.get("auth_token") or d.get("pair")
@@ -458,6 +892,9 @@ async def handle_data(device_id: str, d: dict, legacy: bool = False):
     if not ds.loaded_cfg:
         ds.saved_cfg = await load_saved_cfg(device_id)
         ds.loaded_cfg = True
+    if not ds.loaded_control:
+        ds.saved_control = await load_saved_control(device_id)
+        ds.loaded_control = True
 
     # Sensor suara: payload baru mengirim snd_val (ADC peak-to-peak) dan
     # opsional snd_db. Firmware lama mungkin hanya mengirim flag snd 0/1.
@@ -524,6 +961,17 @@ async def handle_data(device_id: str, d: dict, legacy: bool = False):
     rec["comfort"], rec["factors"] = comfort(rec)
     prev = ds.latest
     ds.latest, ds.last_seen = rec, now
+    schedule_analysis(ds, rec)
+
+    desired = ds.saved_control
+    if desired.get("mode") in ("auto", "manual") and rec["mode"] != desired["mode"] \
+            and now - ds.last_control_resync >= 3:
+        ds.last_control_resync = now
+        try:
+            await asyncio.to_thread(publish, device_id, desired)
+            log.info("sinkron mode %s ke %s", desired["mode"], device_id)
+        except Exception as e:
+            log.warning("sinkron mode gagal ke %s: %s", device_id, e)
 
     if not ds.online:
         ds.online = True
@@ -544,7 +992,20 @@ async def handle_data(device_id: str, d: dict, legacy: bool = False):
         except Exception as e:
             log.warning("sinkron cfg gagal: %s", e)
 
-    if now - ds.last_store >= STORE_INTERVAL - 0.05:
+    record_allowed = False
+    rec_interval = STORE_INTERVAL
+    async with _get_rec_lock():
+        rec_cfg = state.recording
+        if rec_cfg.get("mode") == "timed" and rec_cfg.get("enabled") and rec_cfg.get("ends_at") is not None:
+            if now >= float(rec_cfg["ends_at"]):
+                await _finalize_timed_recording(now)
+        if rec_cfg.get("enabled") and rec_cfg.get("mode") != "paused":
+            target = rec_cfg.get("device_id") or "all"
+            if target in ("all", "") or target == device_id:
+                record_allowed = True
+                rec_interval = max(0.5, float(rec_cfg.get("interval_sec") or STORE_INTERVAL or 2.0))
+
+    if record_allowed and (now - ds.last_store >= rec_interval - 0.05):
         ds.last_store = now
         reading_cols = [
             "device_id", "temperature", "humidity", "gas", "light",
@@ -568,12 +1029,14 @@ async def handle_data(device_id: str, d: dict, legacy: bool = False):
             "dht_ok": rec["dht_ok"],
             "comfort": rec["comfort"],
         }
+        inserted = False
         try:
             ph = ", ".join(f"${i + 1}" for i in range(len(reading_cols)))
             await state.pool.execute(
                 f"INSERT INTO readings({', '.join(reading_cols)}) VALUES({ph})",
                 *[reading_vals[c] for c in reading_cols],
             )
+            inserted = True
         except asyncpg.UndefinedColumnError:
             try:
                 existing_cols = set(await _table_column_names("readings"))
@@ -584,12 +1047,23 @@ async def handle_data(device_id: str, d: dict, legacy: bool = False):
                         f"INSERT INTO readings({', '.join(use_cols)}) VALUES({ph})",
                         *[reading_vals[c] for c in use_cols],
                     )
+                    inserted = True
             except Exception as e2:
                 log.warning("gagal simpan reading (dinamis): %s", e2)
         except asyncpg.UndefinedTableError:
             pass
         except Exception as e:
             log.warning("gagal simpan reading: %s", e)
+
+        if inserted:
+            snap = None
+            async with _get_rec_lock():
+                state.recording["saved_count"] = int(state.recording.get("saved_count") or 0) + 1
+                state.recording["updated_at"] = now
+                if state.recording.get("mode") == "timed":
+                    snap = recording_snapshot()
+            if snap is not None:
+                await broadcast({"type": "recording", "recording": snap})
 
     if now - ds.last_db_seen >= 10:
         ds.last_db_seen = now
@@ -676,6 +1150,22 @@ async def watchdog():
                 ds.online = False
                 await add_event(ds.device_id, "koneksi", f"{ds.device_id} terputus")
                 await broadcast({"type": "presence", "device_id": ds.device_id, "online": False})
+
+
+async def recording_watcher():
+    while True:
+        await asyncio.sleep(0.5)
+        try:
+            rec = state.recording
+            if rec.get("mode") == "timed" and rec.get("enabled") and rec.get("ends_at") is not None:
+                now = time.time()
+                if now >= float(rec["ends_at"]):
+                    async with _get_rec_lock():
+                        await _finalize_timed_recording(now)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("recording_watcher: %s", e)
 
 
 async def retention():
@@ -794,6 +1284,7 @@ async def device_summaries():
             "last_seen": last_seen,
             "last_rssi": r["last_rssi"],
             "latest": latest_val,
+            "analysis": ds.analysis if ds else None,
             "topic_data": TOPIC_DATA_TEMPLATE.format(device_id=dev_id),
             "topic_cmd": TOPIC_CMD_TEMPLATE.format(device_id=dev_id),
         })
@@ -845,11 +1336,19 @@ async def lifespan(app: FastAPI):
     ds = get_device(DEFAULT_DEVICE_ID)
     ds.saved_cfg = await load_saved_cfg(DEFAULT_DEVICE_ID)
     ds.loaded_cfg = True
+    await load_recording_settings()
 
     threading.Thread(target=zenoh_worker, daemon=True, name="zenoh").start()
-    tasks = [asyncio.create_task(watchdog()), asyncio.create_task(retention())]
+    tasks = [
+        asyncio.create_task(watchdog()),
+        asyncio.create_task(recording_watcher()),
+        asyncio.create_task(retention()),
+    ]
     yield
     state.stop.set()
+    for ds in state.devices.values():
+        if ds.analysis_task and not ds.analysis_task.done():
+            ds.analysis_task.cancel()
     for t in tasks:
         t.cancel()
     await state.pool.close()
@@ -912,6 +1411,16 @@ class DevicePatch(BaseModel):
     new_token: Optional[str] = None
 
 
+class RecordingConfigReq(BaseModel):
+    action: Literal["start", "update", "pause", "resume", "continuous"] = "start"
+    mode: Optional[Literal["continuous", "timed", "paused"]] = None
+    interval_sec: Optional[float] = Field(None, ge=0.5, le=86400)
+    duration_sec: Optional[float] = Field(None, ge=1, le=604800)
+    device_id: Optional[str] = None
+    after_finish: Optional[Literal["pause", "continuous"]] = None
+    session_label: Optional[str] = Field(None, max_length=80)
+
+
 @app.get("/api/config")
 async def api_config():
     """Auto-discovery backend untuk frontend statis (Vercel).
@@ -928,12 +1437,116 @@ async def api_config():
         "configured": bool(backend),
         "default_device": DEFAULT_DEVICE_ID,
         "server_time": time.time(),
+        "recording": recording_snapshot(),
         "features": {
             "room_edit": True,
             "websocket": True,
             "multi_device": True,
+            "custom_recording": True,
+            "ollama_analysis": OLLAMA_ENABLED,
+            "ollama_model": OLLAMA_MODEL,
         },
     }
+
+
+@app.get("/api/db/recording")
+async def get_db_recording(
+    action: Optional[Literal["start", "update", "pause", "resume", "continuous"]] = None,
+    interval_sec: Optional[float] = Query(None, ge=0.5, le=86400),
+    device_id: Optional[str] = None,
+):
+    """Ambil status rekaman; parameter action mendukung proxy yang hanya mengizinkan GET."""
+    if action is not None:
+        return await set_db_recording(RecordingConfigReq(
+            action=action, interval_sec=interval_sec, device_id=device_id,
+        ))
+    return recording_snapshot()
+
+
+@app.post("/api/db/recording")
+@app.put("/api/db/recording")
+async def set_db_recording(body: RecordingConfigReq):
+    """Atur interval simpan (1 data per N detik) dan durasi rekaman database."""
+    now = time.time()
+    target_dev = None
+    if body.device_id is not None:
+        raw_dev = body.device_id.strip().lower()
+        if raw_dev in ("", "all", "semua", "*"):
+            target_dev = "all"
+        else:
+            target_dev = check_device_id(raw_dev)
+
+    async with _get_rec_lock():
+        rec = state.recording
+        prev_interval = float(rec.get("interval_sec") or STORE_INTERVAL or 2.0)
+
+        if body.interval_sec is not None:
+            rec["interval_sec"] = round(max(0.5, min(86400.0, float(body.interval_sec))), 2)
+        if body.duration_sec is not None:
+            rec["duration_sec"] = round(max(1.0, min(604800.0, float(body.duration_sec))), 2)
+        if target_dev is not None:
+            rec["device_id"] = target_dev
+        if body.after_finish is not None:
+            rec["after_finish"] = body.after_finish
+        if body.session_label is not None:
+            rec["session_label"] = body.session_label.strip()
+
+        action = body.action
+        req_mode = body.mode
+
+        if action == "pause" or req_mode == "paused":
+            was_running = bool(rec.get("enabled")) and rec.get("mode") != "paused"
+            rec["enabled"] = False
+            rec["mode"] = "paused"
+            rec["ends_at"] = None
+            if was_running:
+                rec["finished_at"] = now
+            ev_msg = f"Rekaman database dijeda (tersimpan {int(rec.get('saved_count') or 0)} data)"
+        elif action in ("continuous", "resume") or req_mode == "continuous":
+            rec["enabled"] = True
+            rec["mode"] = "continuous"
+            rec["started_at"] = now
+            rec["ends_at"] = None
+            rec["finished_at"] = None
+            rec["saved_count"] = 0
+            rec["session_id"] = None
+            for ds in state.devices.values():
+                ds.last_store = 0.0
+            tgt = rec.get("device_id") or "all"
+            tgt_lbl = "semua perangkat" if tgt == "all" else tgt
+            ev_msg = f"Rekaman kontinu aktif ({tgt_lbl}, 1 data/{_format_dur_id(rec['interval_sec'])})"
+        elif action == "update":
+            if abs(float(rec["interval_sec"]) - prev_interval) > 1e-6:
+                for ds in state.devices.values():
+                    ds.last_store = 0.0
+            ev_msg = f"Interval rekaman diubah menjadi 1 data/{_format_dur_id(rec['interval_sec'])}"
+        else:
+            # action == "start" -> mulai sesi berdurasi (timed)
+            dur = float(rec.get("duration_sec") or 60.0)
+            rec["enabled"] = True
+            rec["mode"] = "timed"
+            rec["session_id"] = f"rec_{int(now * 1000)}"
+            rec["started_at"] = now
+            rec["ends_at"] = now + dur
+            rec["finished_at"] = None
+            rec["saved_count"] = 0
+            for ds in state.devices.values():
+                ds.last_store = 0.0
+            tgt = rec.get("device_id") or "all"
+            tgt_lbl = "semua perangkat" if tgt == "all" else tgt
+            ev_msg = (
+                f"Mulai rekaman {_format_dur_id(dur)} "
+                f"({tgt_lbl}, 1 data/{_format_dur_id(rec['interval_sec'])})"
+            )
+
+        rec["updated_at"] = now
+        await save_recording_settings()
+        snap = recording_snapshot()
+
+    ev_dev = (snap.get("device_id") or "all")
+    await add_event(ev_dev if ev_dev != "all" else DEFAULT_DEVICE_ID, "rekaman", ev_msg)
+    await broadcast({"type": "recording", "recording": snap})
+    return snap
 
 
 @app.get("/api/status")
@@ -949,8 +1562,33 @@ async def status(device_id: str = Query(DEFAULT_DEVICE_ID)):
         "topic_pattern": TOPIC_DATA_PATTERN,
         "topic_data": TOPIC_DATA_TEMPLATE.format(device_id=device_id),
         "topic_cmd": TOPIC_CMD_TEMPLATE.format(device_id=device_id),
+        "ollama": {
+            "enabled": OLLAMA_ENABLED,
+            "model": OLLAMA_MODEL,
+            "available": bool(ds.analysis and ds.analysis.get("available")),
+        },
         "server_time": time.time(),
         "devices_online": sum(1 for d in state.devices.values() if d.online),
+    }
+
+
+@app.get("/api/analysis")
+async def ai_analysis(device_id: str = Query(DEFAULT_DEVICE_ID)):
+    device_id = check_device_id(device_id)
+    ds = get_device(device_id)
+    if ds.analysis:
+        return ds.analysis
+    return {
+        "device_id": device_id,
+        "model": OLLAMA_MODEL,
+        "enabled": OLLAMA_ENABLED,
+        "available": False,
+        "pending": bool(ds.latest or (ds.analysis_task and not ds.analysis_task.done())),
+        "message": (
+            "Menganalisis data sensor..." if ds.latest and OLLAMA_ENABLED
+            else "Menunggu data sensor." if OLLAMA_ENABLED
+            else "Analisis LLM dinonaktifkan di config.env."
+        ),
     }
 
 
@@ -1088,8 +1726,14 @@ async def _table_column_names(table: str) -> list[str]:
 
 @app.get("/api/db/overview")
 async def db_overview(limit: int = Query(25, ge=1, le=500),
-                      device_id: Optional[str] = Query(None)):
+                      device_id: Optional[str] = Query(None),
+                      recording_action: Optional[Literal["start", "update", "pause", "resume", "continuous"]] = None,
+                      interval_sec: Optional[float] = Query(None, ge=0.5, le=86400)):
     """Snapshot database untuk halaman Database (tabel, topik, payload, ESP)."""
+    if recording_action is not None:
+        await set_db_recording(RecordingConfigReq(
+            action=recording_action, interval_sec=interval_sec, device_id="all",
+        ))
     db_info = await state.pool.fetchrow(
         """SELECT current_database() AS name,
                   current_setting('server_version') AS version,
@@ -1242,6 +1886,7 @@ async def db_overview(limit: int = Query(25, ge=1, le=500),
         "generated_at": time.time(),
         "readings_device_id": reading_device or None,
         "retention_days": RETENTION_DAYS,
+        "recording": recording_snapshot(),
         "core_tables": list(CORE_TABLES),
         "missing_core_tables": [t for t in CORE_TABLES if t not in existing_tables],
         "missing_core_columns": missing_core_cols,
@@ -2956,6 +3601,18 @@ async def send_cmd(cmd: Cmd, device_id: str = Query(DEFAULT_DEVICE_ID)):
     if not ds.loaded_cfg:
         ds.saved_cfg = await load_saved_cfg(device_id)
         ds.loaded_cfg = True
+    if not ds.loaded_control:
+        ds.saved_control = await load_saved_control(device_id)
+        ds.loaded_control = True
+
+    control = {key: payload[key] for key in ("mode", "m1", "m2", "r1", "r2") if key in payload}
+    if control:
+        ds.saved_control.update(control)
+        await state.pool.execute(
+            """INSERT INTO device_settings(device_id,key,value) VALUES($1,'control',$2::jsonb)
+               ON CONFLICT (device_id,key) DO UPDATE
+               SET value = EXCLUDED.value, updated_at = now()""",
+            device_id, json.dumps(ds.saved_control))
 
     if cmd.cfg:
         cfg = cmd.cfg.model_dump(exclude_none=True)
@@ -3269,6 +3926,7 @@ async def ws_endpoint(ws: WebSocket):
             "type": "hello",
             "default_device": DEFAULT_DEVICE_ID,
             "devices": await device_summaries(),
+            "recording": recording_snapshot(),
         }))
         while True:
             text = await ws.receive_text()

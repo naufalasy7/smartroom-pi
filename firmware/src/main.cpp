@@ -126,6 +126,42 @@ void saveIdentity(const char *id, const char *key) {
   p.end();
 }
 
+void loadControlState() {
+  Preferences p;
+  p.begin("control", true);
+  manualMode = p.getBool("manual", false);
+  manM1 = constrain(p.getInt("m1", 0), 0, 255);
+  manM2 = constrain(p.getInt("m2", 0), 0, 255);
+  manR1 = p.getBool("r1", false);
+  manR2 = p.getBool("r2", false);
+  cfg.temp = p.getFloat("temp", cfg.temp);
+  cfg.hum = p.getFloat("hum", cfg.hum);
+  cfg.gas = constrain(p.getInt("gas", cfg.gas), 0, 4095);
+  cfg.ldr = constrain(p.getInt("ldr", cfg.ldr), 0, 4095);
+  cfg.snd = constrain(p.getInt("snd", cfg.snd), 0, 4095);
+  cfg.sp1 = constrain(p.getInt("sp1", cfg.sp1), 0, 255);
+  cfg.sp2 = constrain(p.getInt("sp2", cfg.sp2), 0, 255);
+  p.end();
+}
+
+void saveControlState() {
+  Preferences p;
+  p.begin("control", false);
+  p.putBool("manual", manualMode);
+  p.putInt("m1", manM1);
+  p.putInt("m2", manM2);
+  p.putBool("r1", manR1);
+  p.putBool("r2", manR2);
+  p.putFloat("temp", cfg.temp);
+  p.putFloat("hum", cfg.hum);
+  p.putInt("gas", cfg.gas);
+  p.putInt("ldr", cfg.ldr);
+  p.putInt("snd", cfg.snd);
+  p.putInt("sp1", cfg.sp1);
+  p.putInt("sp2", cfg.sp2);
+  p.end();
+}
+
 void printIdentity() {
   Serial.printf("[id] device_id : %s\n", deviceId);
   Serial.printf("[id] key       : %s (%u karakter)\n",
@@ -225,6 +261,10 @@ void onCmd(z_loaned_sample_t *sample, void *arg) {
 }
 
 void zenohClose() {
+  if (zOk) {
+    zp_stop_read_task(z_session_loan_mut(&sess));
+    zp_stop_lease_task(z_session_loan_mut(&sess));
+  }
   z_subscriber_drop(z_subscriber_move(&sub));
   z_publisher_drop(z_publisher_move(&pub));
   z_close(z_session_loan_mut(&sess), NULL);
@@ -240,6 +280,13 @@ bool zenohConnect() {
   zp_config_insert(z_config_loan_mut(&config), Z_CONFIG_CONNECT_KEY, ZENOH_LOCATOR);
   if (z_open(&sess, z_config_move(&config), NULL) < 0) {
     Serial.println("gagal");
+    return false;
+  }
+  if (zp_start_read_task(z_session_loan_mut(&sess), NULL) < 0 ||
+      zp_start_lease_task(z_session_loan_mut(&sess), NULL) < 0) {
+    Serial.println("task baca/lease gagal");
+    z_close(z_session_loan_mut(&sess), NULL);
+    z_session_drop(z_session_move(&sess));
     return false;
   }
   z_view_keyexpr_t ke;
@@ -342,13 +389,19 @@ void applyCmd() {
   JsonDocument doc;
   if (deserializeJson(doc, cmdBuf)) { Serial.println("[cmd] JSON tidak valid"); return; }
   Serial.printf("[cmd] %s\n", cmdBuf);
-  if (doc["mode"].is<const char *>()) manualMode = strcmp(doc["mode"].as<const char *>(), "manual") == 0;
+  if (doc["mode"].is<const char *>()) {
+    manualMode = strcmp(doc["mode"].as<const char *>(), "manual") == 0;
+  } else if (doc["mode"].is<String>()) {
+    manualMode = doc["mode"].as<String>() == "manual";
+  }
   if (doc["m1"].is<int>()) manM1 = constrain(doc["m1"].as<int>(), 0, 255);
   if (doc["m2"].is<int>()) manM2 = constrain(doc["m2"].as<int>(), 0, 255);
   if (doc["r1"].is<bool>()) manR1 = doc["r1"].as<bool>();
   else if (doc["r1"].is<int>()) manR1 = doc["r1"].as<int>() != 0;
+  else if (doc["r1"].is<String>()) manR1 = doc["r1"].as<String>() == "1" || doc["r1"].as<String>() == "true";
   if (doc["r2"].is<bool>()) manR2 = doc["r2"].as<bool>();
   else if (doc["r2"].is<int>()) manR2 = doc["r2"].as<int>() != 0;
+  else if (doc["r2"].is<String>()) manR2 = doc["r2"].as<String>() == "1" || doc["r2"].as<String>() == "true";
   JsonObject c = doc["cfg"];
   if (!c.isNull()) {
     if (c["temp"].is<float>()) cfg.temp = c["temp"].as<float>();
@@ -359,6 +412,7 @@ void applyCmd() {
     if (c["sp1"].is<int>()) cfg.sp1 = constrain(c["sp1"].as<int>(), 0, 255);
     if (c["sp2"].is<int>()) cfg.sp2 = constrain(c["sp2"].as<int>(), 0, 255);
   }
+  saveControlState();
 }
 
 // ===============================  OUTPUT
@@ -429,6 +483,7 @@ void printSerial() {
 void setup() {
   Serial.begin(115200);
   loadIdentity();
+  loadControlState();
   printIdentity();
 
   Wire.begin(21, 22);

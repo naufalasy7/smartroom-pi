@@ -542,3 +542,38 @@ Jika Anda adalah agen AI atau developer yang melanjutkan pengembangan proyek ini
 - **Frontend (`frontend/index.html`, `frontend/app.js`)**:
   - Tile/grafik/kartu perangkat memakai **Gas (MQ-135)**, **Cahaya**, dan **Suara**; header tabel **LDR** → **Cahaya**; versi aset `app.js?v=4.3`.
 - **Tooling (`rundatabase.sh`, `README.md`)**: Kolom monitor database `ldr` → `cahaya`; dokumentasi skema disesuaikan.
+
+---
+
+## 22. Deployment Raspberry Pi 4 4GB (Local + Cloudflare Tunnel + Tailscale) — 18 Desember 2026
+- **Lokasi project aktif**: `~/Documents/tubes-smester5-main/tubes-smester5-main` (menggantikan deployment lama di `~/Documents/Database/tubes_semester5/smartroom-pi/smartroom-pi`).
+- **Penyesuaian untuk Raspberry Pi 4 4GB (aarch64, Debian Bookworm, Python 3.11, PostgreSQL 15)**:
+  - `config.env`: `PGDATA_DIR` diubah ke `${ROOT:-$PWD}/database/data`; `run.sh` mengekspor `ROOT` sebelum source `config.env` agar data selalu di folder project aktif (sebelumnya mengarah ke folder lama).
+  - Salinan lama `.venv` (shebang mesin x86) dibuat ulang untuk aarch64 dengan `requirements.txt`; `database/data` PG14 dari mesin x86 (tidak kompatibel dengan PG15 board ini) diarsipkan, cluster PG15 baru dibuat, lalu data live dimigrasikan dari dump (`database/backup_live_20261218.sql`): 3 perangkat, 21.687 readings, 492 events, 1 device_settings.
+  - **Ollama dinonaktifkan** (`OLLAMA_ENABLED=false`, timeout 120 dtk, interval 60 dtk): benchmark `qwen2.5:1.5b` di Pi 4 4GB >120 detik dengan ~1.2GB RAM dan memicu swap. Endpoint `/api/analysis` & `/api/config` tetap melaporkan `ollama_analysis=false` dengan pesan ramah.
+  - `run.sh tunnel start` kini otomatis memperbarui `frontend/backend-config.js` dengan URL tunnel terbaru; `./run.sh autostart` memasang juga `smartroom-tunnel.service` agar tunnels Cloudflare hidup saat boot.
+- **Deploy & verifikasi**:
+  - **Local**: systemd `smartroom.service` aktif; PostgreSQL 5433 + Zenoh 7447 + backend/website 8080. Uji simulator → Zenoh → PostgreSQL → kontrol manual (`m1`, `r1`) → balik `auto` berhasil; `logs/backend.log` 0 error.
+  - **Cloudflare Tunnel**: systemd `smartroom-tunnel.service` aktif; URL dicatat di `logs/tunnel_url.txt` dan `/api/config`; diverifikasi HTTP 200 untuk `/`, `/api/status`, `/api/devices`, `/api/config` via DoH 1.1.1.1 (resolver DNS Tailscale lokal di Pi tidak me-resolve `trycloudflare.com`, pengguna eksternal normal).
+  - **Tailscale**: akses langsung `http://100.94.76.81:8080` dan Zenoh `tcp/100.94.76.81:7447` terverifikasi HTTP 200. `tailscale serve --bg 8080` belum aktif karena fitur Serve tailnet belum di-enable (link aktivasi: `https://login.tailscale.com/f/serve?node=nUviduEy9i11CNTRL`).
+  - Autostart diuji dengan `systemctl start smartroom smartroom-tunnel` setelah `./run.sh stop` + `./run.sh tunnel stop`.
+
+---
+
+## 23. Verifikasi & Penyesuaian Ollama Local LLM (18 Desember 2026)
+- **Status service**: `ollama` aktif (v0.40.19, port `11434`); model tersedia `qwen2.5:0.5b` (dipakai) dan `qwen2.5:1.5b`.
+- **Benchmark**: di Pi 4 4GB dengan beban CPU lain, `qwen2.5:0.5b` menghasilkan ~0.8–1.2 token/detik; prompt eval ~14–15 dtk, total analisis ~59–90 dtk. `qwen2.5:1.5b` tidak layak (butuh >934 MiB + waktu jauh lebih lama).
+- **Perubahan `config.env`**: `OLLAMA_TIMEOUT=300`, `OLLAMA_MAX_TOKENS=80`, `OLLAMA_INTERVAL=180`, tetap `OLLAMA_MODEL=qwen2.5:0.5b`.
+- **Perubahan `backend/main.py`**: ringkasan, penilaian, prioritas, dan pesan keselamatan dihitung deterministik lewat `_rule_analysis`; Ollama hanya menyusun 1–2 saran singkat (prompt ringkas, `keep_alive=5m`, `num_ctx=2048`, `stop=["\n\n"]`) dan hasilnya difilter ketat (harus diawali kata kerja aksi, tanpa angka/judul/markdown); jika tidak lolos, dipakai saran fallback rule-based. Error parsing tidak lagi membuat analisis gagal total.
+- **Verifikasi end-to-end**: `GET /api/analysis?device_id=smartdevice01` → `available=true`, selesai ~59 dtk dengan saran valid `"Nyalakan lampu agar pencahayaan ruangan cukup."`; `GET /api/config` melaporkan `ollama_analysis=true`, `ollama_model=qwen2.5:0.5b`. `bash -n run.sh` dan `compileall backend simulator.py` OK; simulator dimatikan.
+
+---
+
+## 23. Mengaktifkan Analisis Ollama (Local LLM) di Raspberry Pi 4 4GB — 18 Desember 2026
+- **Aktivasi (`config.env`)**: `OLLAMA_ENABLED=true`, `OLLAMA_URL=http://127.0.0.1:11434`, model **`qwen2.5:0.5b`** (diunduh via `ollama pull`, ~397 MB; service `ollama.service` aktif). `OLLAMA_INTERVAL=180`, `OLLAMA_TIMEOUT=300`, `OLLAMA_MAX_TOKENS=80`.
+- **Alasan model 0.5b**: hasil benchmark `qwen2.5:1.5b` di Pi 4 4GB ini >6 menit per analisis (timeout, ~1.2 GB RAM, swap) sehingga tidak layak. `qwen2.5:0.5b` ~0.6 GB RAM dan ~1 token/detik (CPU juga dipakai desktop/agen lain); satu siklus analisis ~55-90 detik.
+- **Backend (`backend/main.py`)**:
+  - Analisis hybrid: `summary`, `assessment`, `priority`, `safety` dihitung deterministik dari ambang batas sensor (`_rule_analysis`) agar tidak halusinasi; Ollama dipakai untuk menyusun 1-2 saran singkat bahasa Indonesia.
+  - Validasi output saran (`_parse_recommendations`): menolak markdown/judul/daftar data/kalimat ngawur; jika tidak valid dipakai saran fallback deterministik (mis. "Nyalakan lampu agar pencahayaan ruangan cukup.").
+  - `_OLLAMA_LOCK` men-serialisasi panggilan Ollama antar perangkat; cooldown `OLLAMA_INTERVAL` dihitung setelah analisis selesai (di `finally`) agar CPU tidak dipakai terus-menerus. Request memakai `num_ctx=2048`, `keep_alive=5m`, `stop=["\n\n"]`.
+- **Verifikasi**: `./run.sh restart`, `/api/config` melaporkan `ollama_analysis=true`, `ollama_model=qwen2.5:0.5b`; `/api/analysis?device_id=smartdevice01` mengembalikan `available=true` (~55 dtk) dengan ringkasan/penilaian/saran valid; `logs/backend.log` tanpa error baru.
